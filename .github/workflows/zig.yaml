@@ -89,8 +89,34 @@ jobs:
           path: zig-cache/test
           if-no-files-found: ignore
 
+      - name: Package release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME -replace '[^0-9A-Za-z._-]', '_'
+          $stage = Join-Path "dist" "zigdonut-$tag"
+          Remove-Item "dist" -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "debug"), (Join-Path $stage "sc") | Out-Null
+
+          Copy-Item "zig-out/bin/zigdonut" $stage
+          Copy-Item "zig-out/bin/zigdonut.exe" $stage
+
+          $debug = @(
+            "pedebug32.exe", "pedebug64.exe",
+            "dotnetdebug32.exe", "dotnetdebug64.exe",
+            "elfdebug", "elfscloader", "test_elf",
+            "runner32.exe", "runner64.exe"
+          )
+          foreach ($name in $debug) {
+            Copy-Item (Join-Path "zig-out/bin" $name) (Join-Path $stage "debug")
+          }
+          Copy-Item "src/bin/*.sc" (Join-Path $stage "sc")
+
+          Compress-Archive -Path $stage -DestinationPath (Join-Path "dist" "zigdonut-$tag.zip") -CompressionLevel Optimal
+
       - name: Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v1
         with:
-          files: ./zig-out/bin/*
+          files: ./dist/*.zip
