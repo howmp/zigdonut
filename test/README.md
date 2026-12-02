@@ -107,14 +107,14 @@ Windows（`run_windows.ps1`）：
 - .NET DLL（默认域、命名域、x86/x64）；
 - v4 runtime、错误 class/method（返回 7）、8000 字节参数成功、8101 生成失败；
 - 同一 `.sc` 连续执行 10 次；
-- `ZIGDONUT_TEST_V2=1` 时验证 `2.0.50727` 回退；v4/v2 共存的机器会自动
-  建一个只含 `v2.0.50727` 的临时 junction 并隐藏 v4，用完删除。
+- 验证 `2.0.50727` 回退；v4/v2 共存的机器会自动建一个只含
+  `v2.0.50727` 的临时 junction 并隐藏 v4，用完删除。
 
 Windows 7（`run_win7.sh`，经 `winremote` 远程执行）：
 
 - 覆盖 PE x86/x64、.NET EXE x86/x64、.NET DLL、无参 Main、宿主命令行、
   错误 class/method、8000 字节参数和 10 次重复执行；
-- 默认 runtime 选择与 `ZIGDONUT_TEST_V2=1` 下的 v2 回退；
+- 默认 runtime 选择与 v2 回退（v2 用例默认必跑）；
 - v4/v2 共存的机器会自动建一个只含 `v2.0.50727` 的临时 junction
   （`COMPLUS_InstallRoot`），用完删除；`ZIGDONUT_CLR_INSTALL_ROOT` 可显式
   覆盖，适合自备隔离 CLR 根；两种情况都不需要改注册表；
@@ -126,7 +126,7 @@ Windows 7（`run_win7.sh`，经 `winremote` 远程执行）：
   fixture 的用例跳过。
 - 没有 .NET Framework：`test-win` 跑完 PE 用例后打印 `SKIP`。
 - 没有 `WINREMOTE_URL` 或服务不可达：`run_win7.sh` 打印 `SKIP` 并退出 0。
-- 远端/本机没有 `v2.0.50727`：v2 用例如实 `SKIP`，不会误报 `PASS`。
+- Win7 远端没有 `v2.0.50727`：v2 用例 `FAIL`，不会误报 `PASS`。
 - 非 Linux host：`test-gen`/`test-elf` 打印 `SKIP`；它们不在 `test` 的依赖里。
 - 非 Windows host：`test-win` 打印 `SKIP`。
 

@@ -5,11 +5,10 @@
 # Required environment:
 #   WINREMOTE_URL, WINREMOTE_USER, WINREMOTE_PASS   (see test/tools/winremote.py)
 # Optional:
-#   ZIGDONUT_TEST_V2=1          verify the v2 fallback
-#   ZIGDONUT_CLR_INSTALL_ROOT   Optional override: CLR root containing only
-#                               v2.0.50727. When unset, a temporary v2-only
-#                               junction is created on the remote host and
-#                               removed afterwards (needed when v4 coexists).
+#   ZIGDONUT_CLR_INSTALL_ROOT   CLR root containing only v2.0.50727. When
+#                               unset, a temporary v2-only junction is created
+#                               on the remote host and removed afterwards
+#                               (needed when v4 coexists).
 #
 # Missing credentials or an unreachable service is reported as SKIP, not PASS.
 set -uo pipefail
@@ -239,24 +238,20 @@ done
 # .NET 2.0 fallback (nightly)
 # ---------------------------------------------------------------------------
 
-if [ "${ZIGDONUT_TEST_V2:-0}" = "1" ]; then
-    if [ ! -f "$fixtures/runtime2.exe" ]; then
-        skip "runtime2.exe fixture not available"
-    fi
-    clr_root="${ZIGDONUT_CLR_INSTALL_ROOT:-}"
-    if [ -z "$clr_root" ]; then
-        # Hide a coexisting v4 so the loader's second candidate (v2) wins.
-        # Explicit ZIGDONUT_CLR_INSTALL_ROOT always takes precedence.
-        clr_root="$(makeV2ClrRoot)" || skip "v2.0.50727 CLR not found on the remote host"
-    fi
-    echo "using CLR install root: $clr_root"
-    # The install root only applies to this case so the rest of the suite
-    # keeps exercising the default runtime.
-    sc="$(gen_dotnet dotnet_runtime2 -r v2.0.50727 "$fixtures/runtime2.exe")"
-    run_case "dotnet-runtime-v2" "$sc" runner64.exe 0 "Environment.Version=2.0.50727" 1 \
-        "$clr_root"
-else
-    echo "SKIP: v2 fallback (set ZIGDONUT_TEST_V2=1 on a v2-only machine)"
+if [ ! -f "$fixtures/runtime2.exe" ]; then
+    fail "runtime2.exe fixture is required for the v2 fallback"
 fi
+clr_root="${ZIGDONUT_CLR_INSTALL_ROOT:-}"
+if [ -z "$clr_root" ]; then
+    # Hide a coexisting v4 so the loader's second candidate (v2) wins.
+    # Explicit ZIGDONUT_CLR_INSTALL_ROOT always takes precedence.
+    clr_root="$(makeV2ClrRoot)" || fail "v2.0.50727 CLR not found on the remote host"
+fi
+echo "using CLR install root: $clr_root"
+# The install root only applies to this case so the rest of the suite
+# keeps exercising the default runtime.
+sc="$(gen_dotnet dotnet_runtime2 -r v2.0.50727 "$fixtures/runtime2.exe")"
+run_case "dotnet-runtime-v2" "$sc" runner64.exe 0 "Environment.Version=2.0.50727" 1 \
+    "$clr_root"
 
 echo "All Win7 remote tests passed."

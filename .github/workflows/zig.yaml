@@ -37,7 +37,7 @@ jobs:
           if-no-files-found: ignore
 
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -56,6 +56,17 @@ jobs:
           }
         shell: pwsh
 
+      - name: Enable .NET Framework 3.5 (CLR 2.0)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Enable-WindowsOptionalFeature -Online -FeatureName NetFx3 -All -NoRestart | Out-Null
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v2.0.50727\csc.exe"
+          if (-not (Test-Path $csc)) {
+            throw "CLR 2.0 csc.exe not found after enabling NetFx3"
+          }
+          Write-Host "using $csc"
+
       - name: Build
         run: zig build
 
@@ -65,7 +76,9 @@ jobs:
       - name: Static shellcode checks
         run: zig build test-static
 
-      - name: PE and .NET E2E
+      - name: PE and .NET E2E (v4 + v2)
+        env:
+          ZIGDONUT_TEST_V2: "1"
         run: zig build test-win
 
       - name: Upload test logs

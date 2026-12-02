@@ -1,8 +1,9 @@
 # Windows PE / .NET end-to-end tests.
 #
 # Invoked by `zig build test-win`. Requires a Windows host with .NET Framework
-# 4.x for the managed cases; PE cases work without it. Missing fixtures or a
-# missing CLR are reported as SKIP, never as PASS.
+# 4.x for the managed cases; PE cases work without it. Missing fixtures are
+# reported as SKIP, never as PASS. With ZIGDONUT_TEST_V2=1 the v2 CLR and csc
+# are required and missing prerequisites are failures.
 
 param(
     [Parameter(Mandatory = $true)][string]$Generator,
@@ -368,7 +369,7 @@ Pass "dotnet-repeat-10"
 if ($env:ZIGDONUT_TEST_V2 -eq "1") {
     $csc2 = Find-Csc "v2.0.50727"
     if (-not $csc2) {
-        Skip "v2 fallback (csc v2.0.50727 not found)"
+        Fail "v2 fallback (csc v2.0.50727 not found)"
     } else {
         & $csc2 /nologo /out:"$fixtures\runtime2.exe" "test\fixtures\dotnet\runtime_info.cs" | Out-Null
         if ($LASTEXITCODE -ne 0) { Fail "csc runtime2" }
@@ -382,7 +383,7 @@ if ($env:ZIGDONUT_TEST_V2 -eq "1") {
             if ($clrRoot) { $autoClrRoot = $true }
         }
         if (-not $clrRoot) {
-            Skip "v2 fallback (v2.0.50727 CLR not found; set ZIGDONUT_CLR_INSTALL_ROOT)"
+            Fail "v2 fallback (v2.0.50727 CLR not found; set ZIGDONUT_CLR_INSTALL_ROOT)"
         } else {
             Write-Host "using CLR install root: $clrRoot"
             $r = Invoke-Runner -Runner $Runner64 -Sc $sc -ClrRoot $clrRoot
