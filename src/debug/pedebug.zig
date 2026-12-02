@@ -6,20 +6,12 @@
 const std = @import("std");
 const loader = @import("peloader");
 
-fn readFile(filename: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var f = try std.fs.cwd().openFile(filename, .{});
-    defer f.close();
-    const size = try f.getEndPos();
-    const data = try allocator.alloc(u8, @truncate(size));
-    _ = try f.readAll(data);
-    return data;
-}
-
 pub fn main() void {
     const allocator = std.heap.page_allocator;
-    var data = readFile(
-        "instance" ++ if (@sizeOf(usize) == 4) "32" else "64",
+    var data = std.fs.cwd().readFileAlloc(
         allocator,
+        "instance" ++ if (@sizeOf(usize) == 4) "32" else "64",
+        1 << 30,
     ) catch {
         std.log.err("Failed to read file", .{});
         return;

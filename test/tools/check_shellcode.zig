@@ -17,18 +17,15 @@ const builtin = @import("builtin");
 const allocator = std.heap.page_allocator;
 
 fn rd16(p: []const u8, off: usize) u16 {
-    return @as(u16, p[off]) | (@as(u16, p[off + 1]) << 8);
+    return std.mem.readInt(u16, p[off..][0..2], .little);
 }
 
 fn rd32(p: []const u8, off: usize) u32 {
-    return @as(u32, p[off]) |
-        (@as(u32, p[off + 1]) << 8) |
-        (@as(u32, p[off + 2]) << 16) |
-        (@as(u32, p[off + 3]) << 24);
+    return std.mem.readInt(u32, p[off..][0..4], .little);
 }
 
 fn rd64(p: []const u8, off: usize) u64 {
-    return @as(u64, rd32(p, off)) | (@as(u64, rd32(p, off + 4)) << 32);
+    return std.mem.readInt(u64, p[off..][0..8], .little);
 }
 
 const Section = struct {

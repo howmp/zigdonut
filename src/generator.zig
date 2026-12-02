@@ -2,7 +2,8 @@ const std = @import("std");
 const cli = @import("args.zig");
 const dotnetblob = @import("dotnetblob.zig");
 const envelope = @import("envelope.zig");
-const st = @import("struct.zig");
+const pe = @import("pe.zig");
+const elf = @import("elf.zig");
 const netpe = @import("netpe.zig");
 const c = @cImport({
     @cInclude("shrink.h");
@@ -120,26 +121,26 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
 }
 
 fn is64PE(data: []const u8) !bool {
-    if (data.len < @sizeOf(st.IMAGE_DOS_HEADER)) return error.NotPE;
-    const dos: *const st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(data.ptr));
+    if (data.len < @sizeOf(pe.IMAGE_DOS_HEADER)) return error.NotPE;
+    const dos: *const pe.IMAGE_DOS_HEADER = @ptrCast(@alignCast(data.ptr));
     if (dos.e_magic != 0x5A4D) return error.NotPE;
 
     const nt_off: usize = @intCast(@as(u32, @bitCast(dos.e_lfanew)));
-    if (nt_off + @sizeOf(st.IMAGE_NT_HEADERS) > data.len) return error.NotPE;
-    const nt: *const st.IMAGE_NT_HEADERS = @ptrFromInt(@intFromPtr(data.ptr) + nt_off);
+    if (nt_off + @sizeOf(pe.IMAGE_NT_HEADERS) > data.len) return error.NotPE;
+    const nt: *const pe.IMAGE_NT_HEADERS = @ptrFromInt(@intFromPtr(data.ptr) + nt_off);
     if (nt.Signature != 0x00004550) return error.NotPE;
 
     return nt.FileHeader.Machine == 0x8664;
 }
 
 fn is64DynElf(data: []const u8) !void {
-    if (data.len < @sizeOf(st.Elf64_Ehdr)) return error.NotELF;
-    const eh: *const st.Elf64_Ehdr = @ptrCast(@alignCast(data.ptr));
-    if (!std.mem.eql(u8, eh.e_ident[0..st.SELFMAG], st.ELFMAG)) return error.NotELF;
-    if (eh.e_ident[st.EI_CLASS] != st.ELFCLASS64) return error.NotELFCLASS64;
-    if (eh.e_ident[st.EI_DATA] != st.ELFDATA2LSB) return error.ELFDATA2LSB;
-    if (eh.e_type != st.ET_DYN) return error.NotDYN;
-    if (eh.e_machine != st.EM_X86_64) return error.NotX86_64;
+    if (data.len < @sizeOf(elf.Elf64_Ehdr)) return error.NotELF;
+    const eh: *const elf.Elf64_Ehdr = @ptrCast(@alignCast(data.ptr));
+    if (!std.mem.eql(u8, eh.e_ident[0..elf.SELFMAG], elf.ELFMAG)) return error.NotELF;
+    if (eh.e_ident[elf.EI_CLASS] != elf.ELFCLASS64) return error.NotELFCLASS64;
+    if (eh.e_ident[elf.EI_DATA] != elf.ELFDATA2LSB) return error.ELFDATA2LSB;
+    if (eh.e_type != elf.ET_DYN) return error.NotDYN;
+    if (eh.e_machine != elf.EM_X86_64) return error.NotX86_64;
 }
 
 const peloader32 = @embedFile("bin/peloader32.sc");

@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const carve = @import("src/carve.zig");
 comptime {
     if (builtin.zig_version.major != 0 or builtin.zig_version.minor != 13) {
         @compileError("zigdonut requires Zig 0.13.x (see README.md)");
@@ -318,8 +319,8 @@ fn addShellcodeLoader(
     dll.root_module.single_threaded = true;
     addWire(b, &dll.root_module);
     const install = b.addInstallArtifact(dll, .{});
-    const carve = GenShellCode.create(b, install, sc_path);
-    step.dependOn(&carve.step);
+    const carve_step = GenShellCode.create(b, install, sc_path);
+    step.dependOn(&carve_step.step);
 }
 
 fn addApultra(obj: *std.Build.Step.Compile) void {
@@ -346,13 +347,13 @@ fn addWire(b: *std.Build, module: *std.Build.Module) void {
 }
 
 /// Map the project's `src/` files as modules so test roots can
-/// `@import("struct")` etc. instead of escaping their module directory.
+/// `@import("pe")` etc. instead of escaping their module directory.
 /// They all share one `wire` module instance to avoid Zig's
 /// "file exists in multiple modules" error.
 fn addSrcImports(b: *std.Build, module: *std.Build.Module) void {
     const wire = b.createModule(.{ .root_source_file = b.path("src/wire.zig") });
     module.addImport("wire", wire);
-    inline for (.{ "args", "depack", "dotnetabi", "dotnetblob", "envelope", "netpe", "struct" }) |name| {
+    inline for (.{ "args", "depack", "dotnetabi", "dotnetblob", "elf", "envelope", "netpe", "pe" }) |name| {
         const m = b.createModule(.{ .root_source_file = b.path("src/" ++ name ++ ".zig") });
         m.addImport("wire", wire);
         module.addImport(name, m);
@@ -389,106 +390,22 @@ fn addSkip(b: *std.Build, step: *std.Build.Step, message: []const u8, windows: b
     step.dependOn(&run.step);
 }
 
-const st = @import("src/struct.zig");
-
-fn getNt(base: *anyopaque) *anyopaque {
-    const dos: *st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(base));
-    return @ptrFromInt(@intFromPtr(base) + @as(u32, @bitCast(dos.e_lfanew)));
-}
-
-fn rva2ofs(comptime T: type, base: *anyopaque, rva: usize, is64: bool) T {
-    const nt = getNt(base);
-
-    var sh: [*c]st.IMAGE_SECTION_HEADER = undefined;
-    var shNum: usize = 0;
-    if (is64) {
-        var nt64: *st.IMAGE_NT_HEADERS64 = @alignCast(@ptrCast(nt));
-        sh = @ptrFromInt(@intFromPtr(&nt64.OptionalHeader) + nt64.FileHeader.SizeOfOptionalHeader);
-        shNum = nt64.FileHeader.NumberOfSections;
-    } else {
-        var nt32: *st.IMAGE_NT_HEADERS32 = @alignCast(@ptrCast(nt));
-        sh = @ptrFromInt(@intFromPtr(&nt32.OptionalHeader) + nt32.FileHeader.SizeOfOptionalHeader);
-        shNum = nt32.FileHeader.NumberOfSections;
-    }
-
-    var ofs: usize = 0;
-    for (0..shNum) |i| {
-        if (rva >= sh[i].VirtualAddress and rva < (sh[i].VirtualAddress + sh[i].SizeOfRawData)) {
-            ofs = sh[i].PointerToRawData + (rva - sh[i].VirtualAddress);
-            break;
-        }
-    }
-    std.debug.assert(ofs != 0);
-    const ptr = @intFromPtr(base) + ofs;
-    return switch (@typeInfo(T)) {
-        .Pointer => {
-            return @as(T, @ptrFromInt(ptr));
-        },
-        .Int => {
-            if (T != usize) {
-                @compileError("expected usize, found '" ++ @typeName(T) ++ "'");
-            }
-            return @as(T, ptr);
-        },
-        else => {
-            @compileError("expected pointer or int, found '" ++ @typeName(T) ++ "'");
-        },
-    };
-}
-
 fn genShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror!void {
     _ = prog_node;
     const c: *GenShellCode = @fieldParentPtr("step", step);
     const allocator = step.owner.allocator;
     const is64 = c.install.artifact.root_module.resolved_target.?.result.cpu.arch == .x86_64;
-    const shellcodePath = c.sc_path;
 
-    {
-        // Read the freshly built artifact directly instead of relying on where
-        // the install step put it (0.13 installs Windows DLLs under bin/).
-        const inst_path = c.install.artifact.getEmittedBin().getPath2(step.owner, step);
-        const inst = std.fs.cwd().readFileAllocOptions(
-            allocator,
-            inst_path,
-            1024 * 64,
-            null,
-            16,
-            null,
-        ) catch unreachable;
-        // get shellcode by resolve go goEnd symbol
-        const nt = getNt(inst.ptr);
-        var rva: u32 = 0;
-        if (is64) {
-            const nt64: *st.IMAGE_NT_HEADERS64 = @alignCast(@ptrCast(nt));
-            rva = nt64.OptionalHeader.DataDirectory[st.IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-        } else {
-            const nt32: *st.IMAGE_NT_HEADERS32 = @alignCast(@ptrCast(nt));
-            rva = nt32.OptionalHeader.DataDirectory[st.IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-        }
-
-        std.debug.assert(rva != 0);
-        const exp = rva2ofs(*align(1) st.IMAGE_EXPORT_DIRECTORY, inst.ptr, rva, is64);
-        const cnt = exp.NumberOfNames;
-        std.debug.assert(cnt != 0);
-        const adr = rva2ofs([*c]align(1) u32, inst.ptr, exp.AddressOfFunctions, is64);
-        const sym = rva2ofs([*c]align(1) u32, inst.ptr, exp.AddressOfNames, is64);
-        const ord = rva2ofs([*c]align(1) u16, inst.ptr, exp.AddressOfNameOrdinals, is64);
-        var goFn: [*c]u8 = undefined;
-        var fnLen: usize = undefined;
-        for (0..cnt) |i| {
-            const sym_ = std.mem.sliceTo(rva2ofs([*c]u8, inst.ptr, sym[i], is64), 0);
-            const adr_ = rva2ofs(usize, inst.ptr, adr[ord[i]], is64);
-            if (std.mem.eql(u8, sym_, "go")) {
-                goFn = @ptrFromInt(adr_);
-            } else if (std.mem.eql(u8, sym_, "goEnd")) {
-                fnLen = adr_ - @as(usize, @intFromPtr(goFn));
-            }
-        }
-        const shellcode = goFn[0..fnLen];
-
-        // write shellcode
-        std.fs.cwd().writeFile(.{ .sub_path = shellcodePath, .data = shellcode }) catch unreachable;
-    }
+    const inst_path = c.install.artifact.getEmittedBin().getPath2(step.owner, step);
+    const inst = std.fs.cwd().readFileAllocOptions(allocator, inst_path, 1024 * 64, null, 16, null) catch |err| {
+        return step.fail("read {s}: {s}", .{ inst_path, @errorName(err) });
+    };
+    const shellcode = carve.extractPe(inst, is64) catch |err| {
+        return step.fail("carve {s}: {s}", .{ inst_path, @errorName(err) });
+    };
+    std.fs.cwd().writeFile(.{ .sub_path = c.sc_path, .data = shellcode }) catch |err| {
+        return step.fail("write {s}: {s}", .{ c.sc_path, @errorName(err) });
+    };
 }
 
 /// gen shellcode
@@ -518,143 +435,18 @@ fn genElfShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror
     _ = prog_node;
     const c: *GenElfShellCode = @fieldParentPtr("step", step);
     const allocator = step.owner.allocator;
-
     const shellcodePath = "src/bin/elfloader64.sc";
 
-    {
-        // Read the freshly built artifact directly (see genShellCode).
-        const inst_path = c.install.artifact.getEmittedBin().getPath2(step.owner, step);
-        const inst = std.fs.cwd().readFileAllocOptions(
-            allocator,
-            inst_path,
-            1024 * 64,
-            null,
-            16,
-            null,
-        ) catch unreachable;
-
-        // Parse ELF to find go and goEnd symbols via .dynsym
-        const eh: *st.Elf64_Ehdr = @ptrCast(@alignCast(inst.ptr));
-        const phdrs: [*c]st.Elf64_Phdr = @ptrCast(@alignCast(inst.ptr + @as(usize, @intCast(eh.e_phoff))));
-
-        // Find PT_DYNAMIC
-        var dyn_offset: u64 = 0;
-        var dyn_size: u64 = 0;
-        for (0..eh.e_phnum) |i| {
-            if (phdrs[i].p_type == st.PT_DYNAMIC) {
-                dyn_offset = phdrs[i].p_offset;
-                dyn_size = phdrs[i].p_filesz;
-                break;
-            }
-        }
-        std.debug.assert(dyn_offset != 0);
-
-        // Parse dynamic entries to find DT_SYMTAB, DT_STRTAB, DT_GNU_HASH
-        const dyn: [*c]st.Elf64_Dyn = @ptrCast(@alignCast(inst.ptr + @as(usize, @intCast(dyn_offset))));
-        const dyn_cnt: usize = @intCast(dyn_size / @sizeOf(st.Elf64_Dyn));
-
-        var symtab_vaddr: u64 = 0;
-        var strtab_vaddr: u64 = 0;
-        var gnu_hash_vaddr: u64 = 0;
-        var hash_vaddr: u64 = 0;
-
-        for (0..dyn_cnt) |i| {
-            if (dyn[i].d_tag == 6) { // DT_SYMTAB
-                symtab_vaddr = dyn[i].d_un.d_ptr;
-            } else if (dyn[i].d_tag == 5) { // DT_STRTAB
-                strtab_vaddr = dyn[i].d_un.d_ptr;
-            } else if (dyn[i].d_tag == 0x6ffffef5) { // DT_GNU_HASH
-                gnu_hash_vaddr = dyn[i].d_un.d_ptr;
-            } else if (dyn[i].d_tag == 4) { // DT_HASH
-                hash_vaddr = dyn[i].d_un.d_ptr;
-            }
-        }
-        std.debug.assert(symtab_vaddr != 0);
-        std.debug.assert(strtab_vaddr != 0);
-
-        const Dynsym64 = extern struct {
-            st_name: u32,
-            st_info: u8,
-            st_other: u8,
-            st_shndx: u16,
-            st_value: u64,
-            st_size: u64,
-        };
-
-        // Determine number of symbols
-        var nsyms: u32 = 0;
-        if (hash_vaddr != 0) {
-            // DT_HASH: nchain field is at offset 4
-            const hash_ptr: [*c]align(1) u32 = elfVaddr2FileOff([*c]align(1) u32, inst.ptr, hash_vaddr, phdrs, eh.e_phnum);
-            nsyms = hash_ptr[1]; // nchain
-        } else if (gnu_hash_vaddr != 0) {
-            // DT_GNU_HASH for ELF64
-            // Header: nbuckets(u32), symoffset(u32), bloom_size(u32), bloom_shift(u32)
-            // Then: bloom[bloom_size] as u64, buckets[nbuckets] as u32, chains[] as u32
-            const gnu_hash_ptr: [*c]align(1) u32 = elfVaddr2FileOff([*c]align(1) u32, inst.ptr, gnu_hash_vaddr, phdrs, eh.e_phnum);
-            const nbuckets = gnu_hash_ptr[0];
-            const symoffset = gnu_hash_ptr[1];
-            const bloom_size = gnu_hash_ptr[2];
-            // bloom filter entries are u64 for ELF64
-            const bloom_end: usize = @intFromPtr(gnu_hash_ptr) + 16 + bloom_size * @sizeOf(u64);
-            const buckets: [*c]align(1) u32 = @ptrFromInt(bloom_end);
-            const chains: [*c]align(1) u32 = @ptrFromInt(bloom_end + nbuckets * @sizeOf(u32));
-
-            // Find max bucket value
-            var max_sym: u32 = 0;
-            for (0..nbuckets) |i| {
-                if (buckets[i] > max_sym) max_sym = buckets[i];
-            }
-
-            if (max_sym >= symoffset) {
-                var chain_idx: usize = max_sym - symoffset;
-                nsyms = max_sym + 1;
-                while (chains[chain_idx] != 0) {
-                    chain_idx += 1;
-                    nsyms += 1;
-                }
-            } else {
-                nsyms = symoffset;
-            }
-        }
-        std.debug.assert(nsyms != 0);
-
-        const symtab: [*c]align(1) Dynsym64 = elfVaddr2FileOff([*c]align(1) Dynsym64, inst.ptr, symtab_vaddr, phdrs, eh.e_phnum);
-        const strtab: [*c]align(1) u8 = elfVaddr2FileOff([*c]align(1) u8, inst.ptr, strtab_vaddr, phdrs, eh.e_phnum);
-
-        var goFn: [*c]u8 = undefined;
-        var fnLen: usize = undefined;
-        for (0..nsyms) |i| {
-            const name: [*c]u8 = @ptrFromInt(@intFromPtr(strtab) + symtab[i].st_name);
-            const nameSlice = std.mem.sliceTo(name, 0);
-            if (std.mem.eql(u8, nameSlice, "go")) {
-                goFn = elfVaddr2FileOff([*c]u8, inst.ptr, symtab[i].st_value, phdrs, eh.e_phnum);
-            } else if (std.mem.eql(u8, nameSlice, "goEnd")) {
-                fnLen = @intFromPtr(elfVaddr2FileOff([*c]u8, inst.ptr, symtab[i].st_value, phdrs, eh.e_phnum)) - @intFromPtr(goFn);
-            }
-        }
-        const shellcode = goFn[0..fnLen];
-
-        // write shellcode
-        std.fs.cwd().writeFile(.{ .sub_path = shellcodePath, .data = shellcode }) catch unreachable;
-    }
-}
-
-fn elfVaddr2FileOff(comptime T: type, base: [*c]u8, vaddr: u64, phdrs: [*c]st.Elf64_Phdr, phnum: u16) T {
-    for (0..phnum) |i| {
-        if (phdrs[i].p_type == st.PT_LOAD) {
-            if (vaddr >= phdrs[i].p_vaddr and vaddr < phdrs[i].p_vaddr + phdrs[i].p_memsz) {
-                const offset = vaddr - phdrs[i].p_vaddr + phdrs[i].p_offset;
-                const ptr = @intFromPtr(base) + @as(usize, @intCast(offset));
-                return switch (@typeInfo(T)) {
-                    .Pointer => @as(T, @ptrFromInt(ptr)),
-                    .Int => @as(T, @intCast(ptr)),
-                    else => @compileError("expected pointer or int"),
-                };
-            }
-        }
-    }
-    std.debug.panic("elfVaddr2FileOff: vaddr 0x{X} not found in any LOAD segment", .{vaddr});
+    const inst_path = c.install.artifact.getEmittedBin().getPath2(step.owner, step);
+    const inst = std.fs.cwd().readFileAllocOptions(allocator, inst_path, 1024 * 64, null, 16, null) catch |err| {
+        return step.fail("read {s}: {s}", .{ inst_path, @errorName(err) });
+    };
+    const shellcode = carve.extractElf(inst) catch |err| {
+        return step.fail("carve {s}: {s}", .{ inst_path, @errorName(err) });
+    };
+    std.fs.cwd().writeFile(.{ .sub_path = shellcodePath, .data = shellcode }) catch |err| {
+        return step.fail("write {s}: {s}", .{ shellcodePath, @errorName(err) });
+    };
 }
 
 /// gen elf shellcode
@@ -677,4 +469,3 @@ const GenElfShellCode = struct {
         return self;
     }
 };
-

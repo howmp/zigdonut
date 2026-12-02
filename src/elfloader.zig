@@ -1,13 +1,9 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const depack = @import("depack.zig");
-const elf = @import("struct.zig");
+const elf = @import("elf.zig");
 const wire = @import("wire");
+const log = @import("log.zig");
 const linux = std.os.linux;
-pub const std_options: std.Options = .{
-    .log_level = if (builtin.output_mode == .Exe) .info else .err,
-};
-
 // MAP_FAILED: mmap returns -1 on failure (as usize)
 const MAP_FAILED_USIZE: usize = @bitCast(@as(isize, -1));
 
@@ -223,13 +219,13 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
     // Reserve address space via raw syscall
     const reserved_int = sys_mmap(0, total_size, 0, mmapFlags(false), @bitCast(@as(isize, -1)), 0);
     if (reserved_int == MAP_FAILED_USIZE) {
-        std.log.info("[x]mmap reserve", .{});
+        log.print("[x]mmap reserve", .{});
         sys_exit(3);
     }
 
     const load_base = reserved_int - @as(usize, @intCast(aligned_min));
 
-    std.log.info("[+]load_base: 0x{X} total_size: {}", .{ load_base, total_size });
+    log.print("[+]load_base: 0x{X} total_size: {}", .{ load_base, total_size });
 
     // Map each LOAD segment
     for (0..e_phnum) |i| {
@@ -244,7 +240,7 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
         const target_addr: usize = load_base + seg_page_vaddr;
         const seg_int = sys_mmap(target_addr, map_size, linux.PROT.READ | linux.PROT.WRITE, mmapFlags(true), @bitCast(@as(isize, -1)), 0);
         if (seg_int == MAP_FAILED_USIZE) {
-            std.log.info("[x]mmap failed", .{});
+            log.print("[x]mmap failed", .{});
             sys_exit(4);
         }
 
@@ -277,7 +273,7 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
         }
     }
     if (@intFromPtr(dyn) == 0) {
-        std.log.info("[x]PIE without PT_DYNAMIC", .{});
+        log.print("[x]PIE without PT_DYNAMIC", .{});
         sys_exit(5);
     }
 
@@ -294,7 +290,7 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
             rela_sz = @intCast(d.*.d_un.d_val);
     }
 
-    std.log.info("[+]reloc rela:{*} sz:{}", .{ rela, rela_sz });
+    log.print("[+]reloc rela:{*} sz:{}", .{ rela, rela_sz });
     const rela_cnt = rela_sz / @sizeOf(elf.Elf64_Rela);
     for (0..rela_cnt) |i| {
         const r = &rela[i];
@@ -302,7 +298,7 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
             const ptr: *align(1) u64 = @ptrFromInt(load_base + @as(usize, @intCast(r.r_offset)));
             ptr.* = @intCast(load_base + @as(usize, @bitCast(r.r_addend)));
         } else {
-            std.log.info("[x]unsupported relocation: {}", .{ELF64_R_TYPE(r.r_info)});
+            log.print("[x]unsupported relocation: {}", .{ELF64_R_TYPE(r.r_info)});
             sys_exit(6);
         }
     }
@@ -320,12 +316,12 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
         }
     }
     if (phdr_addr == 0) {
-        std.log.info("[x]cannot locate program headers", .{});
+        log.print("[x]cannot locate program headers", .{});
         sys_exit(7);
     }
 
     const entry_point = load_base + @as(usize, @intCast(eh.e_entry));
-    std.log.info("[+]entry point: 0x{X}", .{entry_point});
+    log.print("[+]entry point: 0x{X}", .{entry_point});
 
     const stack_top = buildStack(argc, argv, envp, phdr_addr, e_phnum, entry_point);
 
@@ -381,7 +377,7 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
 
     // 重定向 stdout(1) 和 stderr(2) 到临时文件
     if (output_file != null and output_file[0] != 0) {
-        std.log.info("[+]output to {s}\n", .{output_file});
+        log.print("[+]output to {s}", .{output_file});
 
         const O_WRONLY: usize = 1;
         const O_CREAT: usize = 64;
@@ -398,12 +394,12 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
         }
     }
 
-    std.log.info("[+]argc:{}", .{argc});
+    log.print("[+]argc:{}", .{argc});
 
     var i: usize = 0;
     while (i < argc) : (i += 1) {
         if (argv[i] != null) {
-            std.log.info("[+]argv[{}]: {s}", .{ i, argv[i] });
+            log.print("[+]argv[{}]: {s}", .{ i, argv[i] });
         }
     }
 
@@ -411,15 +407,15 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
     const rlen: usize = wire.rd32(info, wire.rawlen_off);
     const packlen: usize = wire.rd32(info, wire.packlen_off);
 
-    if (rlen < packlen) {
-        std.log.info("[x]rlen < packlen", .{});
+    if (!wire.lengthsValid(rlen, packlen)) {
+        log.print("[x]bad rlen/packlen: {}/{}", .{ rlen, packlen });
         sys_exit(1);
     }
 
     const keyBytes = info[wire.key_off..][0..wire.key_len];
 
-    std.log.info("[+]rlen:{} packlen:{}", .{ rlen, packlen });
-    std.log.info("[+]keyBytes: {s}", .{std.fmt.fmtSliceHexLower(keyBytes)});
+    log.print("[+]rlen:{} packlen:{}", .{ rlen, packlen });
+    log.print("[+]keyBytes: {s}", .{std.fmt.fmtSliceHexLower(keyBytes)});
     // 3. 解密数据
     var packdata = (data + wire.elf_info_len)[0..packlen];
     for (0..packdata.len) |j| {
@@ -428,10 +424,10 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
     // 5. 解压数据
     const unpacked_addr = sys_mmap(0, rlen, linux.PROT.READ | linux.PROT.WRITE, mmapFlags(false), @bitCast(@as(isize, -1)), 0);
     if (unpacked_addr == MAP_FAILED_USIZE) {
-        std.log.info("[x]mmap unpacked", .{});
+        log.print("[x]mmap unpacked", .{});
         sys_exit(2);
     }
-    std.log.info("[+]decompress src:0x{X} dst:0x{X}", .{ @intFromPtr(packdata.ptr), unpacked_addr });
+    log.print("[+]decompress src:0x{X} dst:0x{X}", .{ @intFromPtr(packdata.ptr), unpacked_addr });
     depack.depack(packdata, @as([*]u8, @ptrFromInt(unpacked_addr))[0..rlen]);
     // 6. 调用load_and_run
     const unpacked: [*c]u8 = @ptrFromInt(unpacked_addr);

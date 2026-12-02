@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const windows = std.os.windows;
-const st = @import("struct.zig");
+const st = @import("pe.zig");
 const obf = @import("obf.zig");
 
 pub const GetModuleHandleA = *const fn (lpModuleName: ?windows.LPCSTR) callconv(windows.WINAPI) ?windows.PVOID;

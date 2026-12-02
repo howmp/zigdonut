@@ -49,6 +49,12 @@ pub inline fn pe_trailer_len(is64: bool) usize {
     return 1 + (if (is64) 0 else pop_pe_x86.len);
 }
 
+/// Compressed payloads of incompressible input can be as large as the raw
+/// payload, so `rlen == packlen` is valid. Both loaders share this check.
+pub inline fn lengthsValid(rlen: usize, packlen: usize) bool {
+    return packlen != 0 and rlen >= packlen;
+}
+
 pub inline fn rd16(p: []const u8, off: usize) u16 {
     return std.mem.readInt(u16, p[off..][0..2], .little);
 }

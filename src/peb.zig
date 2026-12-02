@@ -8,7 +8,7 @@
 //! out-of-line helper would be emitted outside that range.
 
 const std = @import("std");
-const st = @import("struct.zig");
+const st = @import("pe.zig");
 
 /// Hash used to match export names against the `Api` struct's field names.
 pub inline fn hash(name: []const u8) u32 {

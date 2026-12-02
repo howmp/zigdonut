@@ -4,20 +4,15 @@ const netpe = @import("netpe");
 const allocator = std.testing.allocator;
 
 fn put16(buf: []u8, off: usize, v: u16) void {
-    buf[off] = @truncate(v);
-    buf[off + 1] = @truncate(v >> 8);
+    std.mem.writeInt(u16, buf[off..][0..2], v, .little);
 }
 
 fn put32(buf: []u8, off: usize, v: u32) void {
-    buf[off] = @truncate(v);
-    buf[off + 1] = @truncate(v >> 8);
-    buf[off + 2] = @truncate(v >> 16);
-    buf[off + 3] = @truncate(v >> 24);
+    std.mem.writeInt(u32, buf[off..][0..4], v, .little);
 }
 
 fn put64(buf: []u8, off: usize, v: u64) void {
-    put32(buf, off, @truncate(v));
-    put32(buf, off + 4, @truncate(v >> 32));
+    std.mem.writeInt(u64, buf[off..][0..8], v, .little);
 }
 
 const Metadata = enum { valid, bad_signature, no_nul_tail };

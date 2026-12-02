@@ -23,23 +23,18 @@
 //!   E8 <instlen> | rlen | packlen | key[128] | wipe | packed(blob) | 59 | loader
 
 const std = @import("std");
-const builtin = @import("builtin");
 const windows = std.os.windows;
-const st = @import("struct.zig");
 const depack = @import("depack.zig");
 const abi = @import("dotnetabi.zig");
 const dotnetblob = @import("dotnetblob.zig");
 pub const wire = @import("wire");
 const peb = @import("peb.zig");
 const obf = @import("obf.zig");
+const log = @import("log.zig");
 
 comptime {
     @setEvalBranchQuota(1000000);
 }
-
-pub const std_options: std.Options = .{
-    .log_level = .err,
-};
 
 // ---------------------------------------------------------------------------
 // blob format
@@ -179,7 +174,7 @@ inline fn succeeded(hr: abi.HRESULT) bool {
 }
 
 inline fn dbg(comptime fmt: []const u8, args: anytype) void {
-    if (builtin.output_mode == .Exe) std.debug.print("[dnl] " ++ fmt ++ "\n", args);
+    log.tagged("dnl", fmt, args);
 }
 
 inline fn vtbl(iface: ?*anyopaque) [*]const ?*const anyopaque {
