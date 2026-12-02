@@ -25,7 +25,7 @@ inline fn sys_mprotect(addr: usize, len: usize, prot: usize) usize {
     return linux.syscall3(.mprotect, addr, len, prot);
 }
 
-fn sys_exit(code: usize) noreturn {
+inline fn sys_exit(code: usize) noreturn {
     _ = linux.syscall1(.exit, code);
     unreachable;
 }
@@ -56,14 +56,6 @@ inline fn sys_close(fd: usize) usize {
 
 inline fn sys_chdir(path: [*:0]const u8) usize {
     return linux.syscall1(.chdir, @intFromPtr(path));
-}
-
-inline fn sys_getpid() usize {
-    return linux.syscall0(.getpid);
-}
-
-inline fn sys_write(fd: usize, buf: [*]const u8, count: usize) usize {
-    return linux.syscall3(.write, fd, @intFromPtr(buf), count);
 }
 
 // ============================================================
@@ -99,34 +91,27 @@ inline fn buildStack(
         }) {}
     }
 
-    // Auxiliary vector: 6 data entries + AT_NULL terminator = 7 pairs
+    // Auxiliary vector: 6 data entries + AT_NULL terminator = 7 pairs.
     const auxv_pairs: usize = 7;
-    // AT_RANDOM needs 16 bytes of random data
+    // AT_RANDOM needs 16 bytes behind the frame.
     const random_data_size: usize = 16;
 
-    // Total number of 8-byte slots
-    const n_slots = 1 + (argc + 1) + (envc + 1) + (auxv_pairs * 2);
-    const frame_size = n_slots * @sizeOf(usize);
-
-    // Allocate on the current stack as a local array
-    // (compiler-managed, unlike sub %rsp which breaks the frame)
-    // 512 usize = 4096 bytes; truncate envp if needed
+    // 512 usize = 4096 bytes, minus the random block and alignment slack.
     const max_buf = 512;
-    const max_frame = max_buf * @sizeOf(usize) - random_data_size;
-    const fit_envc = if (frame_size > max_frame) blk: {
-        const auxv_size = auxv_pairs * 2 * @sizeOf(usize);
-        const overhead = (1 + (argc + 1) + 1) * @sizeOf(usize) + auxv_size;
-        const avail = max_frame -| overhead;
-        break :blk avail / @sizeOf(usize);
-    } else envc;
-    const actual_n_slots = 1 + (argc + 1) + (fit_envc + 1) + (auxv_pairs * 2);
-    const actual_frame_size = actual_n_slots * @sizeOf(usize);
+    const max_frame = max_buf * @sizeOf(usize) - random_data_size - 16;
+
+    // argc + argv NULL + envp NULL + auxv pairs are fixed; envp is truncated.
+    const fixed_slots = 1 + (argc + 1) + 1 + auxv_pairs * 2;
+    const env_capacity = max_frame / @sizeOf(usize) -| fixed_slots;
+    const fit_envc = @min(envc, env_capacity);
+    const frame_size = (fixed_slots + fit_envc) * @sizeOf(usize);
+
     var buf: [max_buf]usize = undefined;
     const alloc_ptr: usize = @intFromPtr(&buf);
 
-    // Align the frame start to 16 bytes
+    // Align the frame start to 16 bytes.
     const frame_start = (alloc_ptr + 15) & ~@as(usize, 15);
-    var random_data: [*c]u8 = @ptrFromInt(frame_start + actual_frame_size);
+    var random_data: [*c]u8 = @ptrFromInt(frame_start + frame_size);
 
     // Fill random data for AT_RANDOM
     for (0..random_data_size) |i| {
@@ -187,10 +172,7 @@ inline fn buildStack(
 // Load and run ELF from memory
 // ============================================================
 const pagesize = 4096;
-inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv: [*c][*c]const u8, envp: [*c][*c]u8) void {
-    _ = elf_size;
-    // validateElf(elf_contents, elf_size);
-
+inline fn load_and_run(elf_contents: [*c]u8, argc: usize, argv: [*c][*c]const u8, envp: [*c][*c]u8) void {
     const eh: *elf.Elf64_Ehdr = @ptrCast(@alignCast(elf_contents));
     const e_phoff = eh.e_phoff;
     const e_phnum = eh.e_phnum;
@@ -431,6 +413,6 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
     depack.depack(packdata, @as([*]u8, @ptrFromInt(unpacked_addr))[0..rlen]);
     // 6. 调用load_and_run
     const unpacked: [*c]u8 = @ptrFromInt(unpacked_addr);
-    load_and_run(unpacked, rlen, argc, argv, envp);
+    load_and_run(unpacked, argc, argv, envp);
 }
 pub export fn goEnd() void {}

@@ -13,7 +13,7 @@ const windows = std.os.windows;
 const st = @import("pe.zig");
 const obf = @import("obf.zig");
 
-pub const GetModuleHandleA = *const fn (lpModuleName: ?windows.LPCSTR) callconv(windows.WINAPI) ?windows.PVOID;
+pub const LoadLibraryA = *const fn (lpLibFileName: windows.LPCSTR) callconv(windows.WINAPI) windows.PVOID;
 
 pub const not_found = std.math.maxInt(usize);
 
@@ -24,6 +24,48 @@ inline fn eqlBytes(a: []const u8, b: []const u8) bool {
         if (ca != cb) return false;
     }
     return true;
+}
+
+inline fn indexOfInt(comptime T: type, haystack: []const u8, start: usize, value: T) usize {
+    const n = @sizeOf(T);
+    if (haystack.len < n) return not_found;
+    var i = start;
+    const end = haystack.len - n;
+    while (i <= end) : (i += 1) {
+        const p: *align(1) const T = @ptrCast(&haystack[i]);
+        if (p.* == value) return i;
+    }
+    return not_found;
+}
+
+inline fn indexOfEh4(memory: []const u8, filter_fn: u32) usize {
+    if (memory.len < 12) return not_found;
+    var i: usize = 0;
+    const end = memory.len - 12;
+    while (i <= end) : (i += 1) {
+        const p: *align(1) const [3]u32 = @ptrCast(&memory[i]);
+        if (p[0] == 0 and p[1] == 0xFFFFFFFE and p[2] == filter_fn) return i;
+    }
+    return not_found;
+}
+
+inline fn indexOfTwo(haystack: []const u8, start: usize, a: u8, b: u8) usize {
+    if (haystack.len < 2) return not_found;
+    var i = start;
+    const end = haystack.len - 1;
+    while (i < end) : (i += 1) {
+        if (haystack[i] == a and haystack[i + 1] == b) return i;
+    }
+    return not_found;
+}
+
+inline fn lastIndexOfTwo(haystack: []const u8, a: u8, b: u8) usize {
+    if (haystack.len < 2) return not_found;
+    var i = haystack.len - 1;
+    while (i > 0) : (i -= 1) {
+        if (haystack[i - 1] == a and haystack[i] == b) return i - 1;
+    }
+    return not_found;
 }
 
 inline fn indexOfBytes(haystack: []const u8, start: usize, needle: []const u8) usize {
@@ -55,8 +97,9 @@ const x64_unwind_code_count_offset = 10;
 // x64: UNW_FLAG_EHANDLER in UNWIND_INFO.Flags.
 const unw_flag_ehandler = 1;
 
-pub inline fn find(getModuleHandleA: GetModuleHandleA) usize {
-    const ntdll = getModuleHandleA(obf.z("ntdll.dll")) orelse return not_found;
+pub inline fn find(loadLibraryA: LoadLibraryA) usize {
+    const ntdll = loadLibraryA(obf.z("ntdll.dll"));
+    if (@intFromPtr(ntdll) == 0) return not_found;
     const dos: *const st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(ntdll));
     const nt: *const st.IMAGE_NT_HEADERS = @ptrFromInt(@intFromPtr(ntdll) + @as(usize, @as(u32, @bitCast(dos.e_lfanew))));
 
@@ -74,39 +117,27 @@ pub inline fn find(getModuleHandleA: GetModuleHandleA) usize {
 }
 
 inline fn findX86(memory: []const u8, strptr: usize) usize {
-    const str_ref = indexOfBytes(memory, 0, std.mem.asBytes(&strptr));
+    const str_ref = indexOfInt(u32, memory, 0, @intCast(strptr));
     if (str_ref == not_found) return not_found;
 
-    const filter_sig = obf.str("\xEC\x8B");
-    const filter_pos = std.mem.lastIndexOfLinear(u8, memory[0..str_ref], filter_sig) orelse return not_found;
+    const filter_pos = lastIndexOfTwo(memory[0..str_ref], 0xEC, 0x8B);
+    if (filter_pos == not_found) return not_found;
     const filter_fn = @intFromPtr(memory.ptr) + filter_pos - x86_filter_fn_prefix;
 
-    const Eh4Record = extern struct {
-        ehcookie_offset: u32 align(4),
-        enclosing_level: u32 align(4),
-        filter_func: usize align(4),
-    };
-    const record = Eh4Record{
-        .ehcookie_offset = 0,
-        .enclosing_level = 0xFFFFFFFE,
-        .filter_func = filter_fn,
-    };
-
-    const record_pos = indexOfBytes(memory, 0, std.mem.asBytes(&record));
+    const record_pos = indexOfEh4(memory, @intCast(filter_fn));
     if (record_pos == not_found) return not_found;
     const scope_table = @intFromPtr(memory.ptr) + record_pos - x86_eh4_record_prefix;
 
-    const push_ref = indexOfBytes(memory, 0, std.mem.asBytes(&scope_table));
+    const push_ref = indexOfInt(u32, memory, 0, @intCast(scope_table));
     if (push_ref == not_found) return not_found;
     return @intFromPtr(memory.ptr) + push_ref - x86_push_offset_prefix;
 }
 
 inline fn findX64(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, strptr: usize) usize {
     // 1. `lea rdx, [rip+disp]` pointing at the string.
-    const lea_sig = obf.str("\x48\x8D");
     var pos: usize = 0;
     while (true) {
-        pos = indexOfBytes(memory, pos, lea_sig);
+        pos = indexOfTwo(memory, pos, 0x48, 0x8D);
         if (pos == not_found) return not_found;
         const displacement = @as(*align(1) const i32, @ptrCast(&memory[pos + 3])).*;
         const expected: i32 = @truncate(@as(isize, @bitCast(strptr -% (@intFromPtr(memory.ptr) + pos + 7))));
@@ -115,14 +146,15 @@ inline fn findX64(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, strptr: us
     }
 
     // 2. Walk back to `push rbp` to get the filter's RVA.
-    const filter_pos = std.mem.lastIndexOfLinear(u8, memory[0..pos], obf.str("\x40\x55")) orelse return not_found;
+    const filter_pos = lastIndexOfTwo(memory[0..pos], 0x40, 0x55);
+    if (filter_pos == not_found) return not_found;
     const filter_rva: u32 = @truncate(@intFromPtr(memory.ptr) + filter_pos - nt.OptionalHeader.ImageBase);
 
     // 3. C_SCOPE_TABLE: count == 1 followed by a reference to the filter.
     var scope_table: usize = undefined;
     pos = 0;
     while (true) {
-        pos = indexOfBytes(memory, pos, std.mem.asBytes(&filter_rva));
+        pos = indexOfInt(u32, memory, pos, filter_rva);
         if (pos == not_found) return not_found;
         if (@as(*align(1) const u32, @ptrCast(&memory[pos - x64_scope_count_offset])).* == 1) {
             scope_table = @intFromPtr(memory.ptr) + pos - x64_scope_table_prefix;
@@ -147,7 +179,7 @@ inline fn findX64(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, strptr: us
 
     // 5. RUNTIME_FUNCTION.BeginAddress is the function RVA.
     const hdr_rva: u32 = @truncate(@intFromPtr(hdr) - nt.OptionalHeader.ImageBase);
-    pos = indexOfBytes(memory, 0, std.mem.asBytes(&hdr_rva));
+    pos = indexOfInt(u32, memory, 0, hdr_rva);
     if (pos == not_found) return not_found;
     const fn_rva = @as(*align(1) const u32, @ptrCast(&memory[pos - x64_runtime_begin_offset])).*;
     return fn_rva + nt.OptionalHeader.ImageBase;

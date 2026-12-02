@@ -11,7 +11,7 @@ const Reader = struct {
     dst: [*]u8,
     tag: u8 = 0,
     bits_left: u8 = 0,
-    last_offset: usize = 0,
+    last_offset: u32 = 0,
     last_was_match: bool = false,
 };
 
@@ -26,30 +26,30 @@ inline fn putByte(r: *Reader, b: u8) void {
     r.dst += 1;
 }
 
-inline fn bit(r: *Reader) usize {
+inline fn bit(r: *Reader) u32 {
     if (r.bits_left == 0) {
         r.tag = nextByte(r);
         r.bits_left = 8;
     }
     r.bits_left -= 1;
-    const b: usize = (r.tag >> 7) & 1;
+    const b: u32 = (r.tag >> 7) & 1;
     r.tag <<= 1;
     return b;
 }
 
 /// Elias-gamma style length: data bits followed by a continuation bit.
-inline fn gamma(r: *Reader) usize {
-    var v: usize = 1;
+inline fn gamma(r: *Reader) u32 {
+    var v: u32 = 1;
     while (true) {
         v = (v *% 2) +% bit(r);
         if (bit(r) == 0) return v;
     }
 }
 
-inline fn copyMatch(r: *Reader, offset: usize, len: usize) void {
+inline fn copyMatch(r: *Reader, offset: u32, len: u32) void {
     var n = len;
     while (n != 0) : (n -= 1) {
-        putByte(r, (r.dst - offset)[0]);
+        putByte(r, (r.dst - @as(usize, offset))[0]);
     }
 }
 
@@ -69,13 +69,13 @@ pub inline fn depack(src: []const u8, dst: []u8) void {
         if (bit(&r) == 0) {
             // '10': 8+n bits offset, or a repeat of the previous offset
             const raw = gamma(&r);
-            var offset: usize = undefined;
-            var len: usize = undefined;
+            var offset: u32 = undefined;
+            var len: u32 = undefined;
             if (!r.last_was_match and raw == 2) {
                 offset = r.last_offset;
                 len = gamma(&r);
             } else {
-                offset = raw - (if (r.last_was_match) @as(usize, 2) else @as(usize, 3));
+                offset = raw - (if (r.last_was_match) @as(u32, 2) else @as(u32, 3));
                 offset = (offset *% 256) +% nextByte(&r);
                 len = gamma(&r);
                 if (offset >= 32000) len += 1;
@@ -92,17 +92,17 @@ pub inline fn depack(src: []const u8, dst: []u8) void {
             // '110': 7 bits offset + 1 bit length; 0 terminates the stream
             const cmd = nextByte(&r);
             if (cmd == 0) return;
-            const offset = @as(usize, cmd) >> 1;
-            copyMatch(&r, offset, @as(usize, cmd & 1) + 2);
+            const offset = @as(u32, cmd) >> 1;
+            copyMatch(&r, offset, @as(u32, cmd & 1) + 2);
             r.last_offset = offset;
             r.last_was_match = true;
             continue;
         }
 
         // '111': 4 bit offset, one byte (a zero offset writes a zero byte)
-        var offset: usize = 0;
+        var offset: u32 = 0;
         inline for (0..4) |_| offset = (offset << 1) | bit(&r);
-        putByte(&r, if (offset == 0) 0 else (r.dst - offset)[0]);
+        putByte(&r, if (offset == 0) 0 else (r.dst - @as(usize, offset))[0]);
         r.last_was_match = false;
     }
 }

@@ -127,7 +127,7 @@ inline fn resolveImports(img: *const PeImage) void {
     var imp: [*c]st.IMAGE_IMPORT_DESCRIPTOR = rva2va([*c]st.IMAGE_IMPORT_DESCRIPTOR, img.cs.ptr, rva);
     while (imp.*.Name != 0) : (imp += 1) {
         const dll_name: [*c]u8 = rva2va([*c]u8, img.cs.ptr, imp.*.Name);
-        const dll = img.apis.GetModuleHandleA.?(dll_name) orelse img.apis.LoadLibraryA.?(dll_name);
+        const dll = img.apis.LoadLibraryA.?(dll_name);
         zero(dll_name);
 
         var original: [*c]st.IMAGE_THUNK_DATA = rva2va([*c]st.IMAGE_THUNK_DATA, img.cs.ptr, imp.*.OriginalFirstThunk);
@@ -169,7 +169,7 @@ inline fn protectSections(img: *const PeImage) void {
 }
 
 inline fn installTls(img: *const PeImage) void {
-    const tls_ldr = ldrp.find(img.apis.GetModuleHandleA.?);
+    const tls_ldr = ldrp.find(img.apis.LoadLibraryA.?);
     if (tls_ldr != ldrp.not_found) {
         img.tls_entry.DllBase = img.cs.ptr;
         if (@sizeOf(usize) == 8) {
@@ -235,9 +235,6 @@ const ApiAddr = struct {
     LoadLibraryA: ?*const fn (
         lpLibFileName: windows.LPCSTR,
     ) callconv(windows.WINAPI) windows.PVOID = null,
-    GetModuleHandleA: ?*const fn (
-        lpModuleName: ?windows.LPCSTR,
-    ) callconv(windows.WINAPI) ?windows.PVOID = null,
     VirtualAlloc: ?*const fn (
         lpAddress: usize,
         dwSize: windows.SIZE_T,

@@ -8,6 +8,7 @@ const netpe = @import("netpe.zig");
 const c = @cImport({
     @cInclude("shrink.h");
     @cInclude("expand.h");
+    @cInclude("stdio.h");
 });
 
 const allocator = std.heap.c_allocator;
@@ -75,7 +76,7 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         .{ opts.infile, opts.outfile, opts.wipe_header },
     );
 
-    const data = std.fs.cwd().readFileAlloc(allocator, opts.infile, max_input_len) catch |err| {
+    const data = readFile(opts.infile) catch |err| {
         std.debug.print("read file: {s}: {s}\n", .{ opts.infile, @errorName(err) });
         return 2;
     };
@@ -223,7 +224,35 @@ fn writePacked(
     defer allocator.free(out);
 
     const sc = try envelope.encode(out, kind, data.len, zipdata, &key, wipe_header, loader_sc, is64);
-    try std.fs.cwd().writeFile(.{ .sub_path = outpath, .data = sc });
+    try writeFile(outpath, sc);
+}
+
+fn readFile(path: []const u8) ![]u8 {
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    const f = c.fopen(path_z.ptr, "rb") orelse return error.OpenFailed;
+    defer _ = c.fclose(f);
+
+    if (c.fseek(f, 0, c.SEEK_END) != 0) return error.SeekFailed;
+    const size = c.ftell(f);
+    if (size < 0) return error.SeekFailed;
+    if (size > max_input_len) return error.FileTooBig;
+    if (c.fseek(f, 0, c.SEEK_SET) != 0) return error.SeekFailed;
+
+    const buf = try allocator.alloc(u8, @intCast(size));
+    errdefer allocator.free(buf);
+    if (c.fread(buf.ptr, 1, buf.len, f) != buf.len) return error.ShortRead;
+    return buf;
+}
+
+fn writeFile(path: []const u8, data: []const u8) !void {
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    const f = c.fopen(path_z.ptr, "wb") orelse return error.OpenFailed;
+    defer _ = c.fclose(f);
+    if (c.fwrite(data.ptr, 1, data.len, f) != data.len) return error.ShortWrite;
 }
 
 fn ap_compress(data: []const u8) ![]u8 {
