@@ -1,23 +1,46 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const string = []const u8;
+
+comptime {
+    if (builtin.zig_version.major != 0 or builtin.zig_version.minor != 13) {
+        @compileError("zigdonut requires Zig 0.13.x (see README.md)");
+    }
+}
 
 pub fn build(b: *std.Build) void {
 
-    // peloaders for debug
+    // PE loader debug harness
 
     {
         inline for (&.{ .{ "x86", "32" }, .{ "x86_64", "64" } }) |t| {
-            var target = std.zig.CrossTarget.parse(.{ .arch_os_abi = t[0] ++ "-windows-msvc" }) catch unreachable;
-            // var cpu_model = target.getCpuArch().parseCpuModel("generic") catch unreachable;
-            // target.cpu_model = .{ .explicit = cpu_model };
+            const target = resolveTarget(b, t[0], .windows, .msvc);
             const exe = b.addExecutable(.{
                 .name = "pedebug" ++ t[1],
-                .root_source_file = .{ .path = "src/peloader.zig" },
+                .root_source_file = b.path("src/debug/pedebug.zig"),
                 .target = target,
                 .optimize = .ReleaseSmall,
             });
-            exe.unwind_tables = false;
-            exe.single_threaded = true;
+            exe.root_module.addImport("peloader", b.createModule(.{ .root_source_file = b.path("src/peloader.zig") }));
+            exe.root_module.unwind_tables = false;
+            exe.root_module.single_threaded = true;
+            b.installArtifact(exe);
+        }
+    }
+
+    // dotnetloader debug harnesses
+    {
+        inline for (&.{ .{ "x86", "32" }, .{ "x86_64", "64" } }) |t| {
+            const target = resolveTarget(b, t[0], .windows, .msvc);
+            const exe = b.addExecutable(.{
+                .name = "dotnetdebug" ++ t[1],
+                .root_source_file = b.path("src/debug/dotnetdebug.zig"),
+                .target = target,
+                .optimize = .ReleaseSmall,
+            });
+            exe.root_module.addImport("dotnetloader", b.createModule(.{ .root_source_file = b.path("src/dotnetloader.zig") }));
+            exe.root_module.unwind_tables = false;
+            exe.root_module.single_threaded = true;
             b.installArtifact(exe);
         }
     }
@@ -25,15 +48,16 @@ pub fn build(b: *std.Build) void {
     // elfloader for debug (x86_64-linux only)
 
     {
-        var target = std.zig.CrossTarget.parse(.{ .arch_os_abi = "x86_64-linux-musl" }) catch unreachable;
+        const target = resolveTarget(b, "x86_64", .linux, .musl);
         const exe = b.addExecutable(.{
             .name = "elfdebug",
-            .root_source_file = .{ .path = "src/elfloader.zig" },
+            .root_source_file = b.path("src/debug/elfdebug.zig"),
             .target = target,
             .optimize = .ReleaseSmall,
         });
-        exe.unwind_tables = false;
-        exe.single_threaded = true;
+        exe.root_module.addImport("elfloader", b.createModule(.{ .root_source_file = b.path("src/elfloader.zig") }));
+        exe.root_module.unwind_tables = false;
+        exe.root_module.single_threaded = true;
         b.installArtifact(exe);
     }
 
@@ -42,19 +66,38 @@ pub fn build(b: *std.Build) void {
 
     {
         inline for (&.{ "x86", "x86_64" }) |arch| {
-            var target = std.zig.CrossTarget.parse(.{ .arch_os_abi = arch ++ "-windows-msvc" }) catch unreachable;
-            // var cpu_model = target.getCpuArch().parseCpuModel("generic") catch unreachable;
-            // target.cpu_model = .{ .explicit = cpu_model };
+            const target = resolveTarget(b, arch, .windows, .msvc);
             const dll = b.addSharedLibrary(.{
                 .name = "peloader-" ++ arch,
-                .root_source_file = .{ .path = "src/peloader.zig" },
+                .root_source_file = b.path("src/peloader.zig"),
                 .target = target,
                 .optimize = .ReleaseSmall,
             });
-            dll.single_threaded = true;
+            dll.root_module.single_threaded = true;
             const install = b.addInstallArtifact(dll, .{});
-            const c = GenShellCode.create(b, install);
+            const sc_path = if (std.mem.eql(u8, arch, "x86")) "src/bin/peloader32.sc" else "src/bin/peloader64.sc";
+            const c = GenShellCode.create(b, install, sc_path);
             peloaders_step.dependOn(&c.step);
+        }
+    }
+
+    // dotnetloaders for gen shellcode
+    const dotnetloaders_step = b.step("dotnetloaders", "Build and ReleaseSmall dotnetloaders dll and shellcode");
+
+    {
+        inline for (&.{ "x86", "x86_64" }) |arch| {
+            const target = resolveTarget(b, arch, .windows, .msvc);
+            const dll = b.addSharedLibrary(.{
+                .name = "dotnetloader-" ++ arch,
+                .root_source_file = b.path("src/dotnetloader.zig"),
+                .target = target,
+                .optimize = .ReleaseSmall,
+            });
+            dll.root_module.single_threaded = true;
+            const install = b.addInstallArtifact(dll, .{});
+            const sc_path = if (std.mem.eql(u8, arch, "x86")) "src/bin/dotnetloader32.sc" else "src/bin/dotnetloader64.sc";
+            const c = GenShellCode.create(b, install, sc_path);
+            dotnetloaders_step.dependOn(&c.step);
         }
     }
 
@@ -62,40 +105,40 @@ pub fn build(b: *std.Build) void {
     const elfloaders_step = b.step("elfloaders", "Build and ReleaseSmall elfloaders so and shellcode");
 
     {
-        var target = std.zig.CrossTarget.parse(.{ .arch_os_abi = "x86_64-linux-musl" }) catch unreachable;
+        const target = resolveTarget(b, "x86_64", .linux, .musl);
         const so = b.addSharedLibrary(.{
             .name = "elfloader-x86_64",
-            .root_source_file = .{ .path = "src/elfloader.zig" },
+            .root_source_file = b.path("src/elfloader.zig"),
             .target = target,
             .optimize = .ReleaseSmall,
         });
-        so.single_threaded = true;
+        so.root_module.single_threaded = true;
         const install = b.addInstallArtifact(so, .{});
         const c = GenElfShellCode.create(b, install);
         elfloaders_step.dependOn(&c.step);
     }
     // elfscloader for debug (x86_64-linux only)
     {
-        var target = std.zig.CrossTarget.parse(.{ .arch_os_abi = "x86_64-linux-musl" }) catch unreachable;
+        const target = resolveTarget(b, "x86_64", .linux, .musl);
         const exe = b.addExecutable(.{
             .name = "elfscloader",
             .target = target,
             .optimize = .ReleaseSmall,
         });
-        exe.addCSourceFile(.{ .file = .{ .path = "src/elfscloader.c" }, .flags = &.{} });
+        exe.addCSourceFile(.{ .file = b.path("src/debug/elfscloader.c"), .flags = &.{} });
         exe.linkLibC();
         b.installArtifact(exe);
     }
     // test_elf for debug (x86_64-linux only)
     {
-        var target = std.zig.CrossTarget.parse(.{ .arch_os_abi = "x86_64-linux-musl" }) catch unreachable;
+        const target = resolveTarget(b, "x86_64", .linux, .musl);
         const exe = b.addExecutable(.{
             .name = "test_elf",
             .target = target,
             .optimize = .ReleaseSmall,
         });
         exe.pie = true;
-        exe.addCSourceFile(.{ .file = .{ .path = "src/test_elf.c" }, .flags = &.{
+        exe.addCSourceFile(.{ .file = b.path("testdata/elf/test_elf.c"), .flags = &.{
             "-Wall",
             "-Wextra",
             "-O2",
@@ -108,14 +151,15 @@ pub fn build(b: *std.Build) void {
     {
         const gen = b.addExecutable(.{
             .name = "zigdonut",
-            .root_source_file = .{ .path = "src/generator.zig" },
-            .target = std.zig.CrossTarget.parse(.{ .arch_os_abi = "x86-windows-gnu" }) catch unreachable,
+            .root_source_file = b.path("src/generator.zig"),
+            .target = resolveTarget(b, "x86", .windows, .gnu),
             .optimize = .ReleaseSmall,
         });
-        gen.unwind_tables = false;
+        gen.root_module.unwind_tables = false;
         var d = AddDeps.create(b, gen, genCpackages);
         gen.step.dependOn(&d.step);
         gen.step.dependOn(peloaders_step);
+        gen.step.dependOn(dotnetloaders_step);
         b.installArtifact(gen);
     }
 
@@ -123,28 +167,245 @@ pub fn build(b: *std.Build) void {
     {
         const gen = b.addExecutable(.{
             .name = "zigdonut",
-            .root_source_file = .{ .path = "src/generator.zig" },
-            .target = std.zig.CrossTarget.parse(.{ .arch_os_abi = "x86_64-linux-musl" }) catch unreachable,
+            .root_source_file = b.path("src/generator.zig"),
+            .target = resolveTarget(b, "x86_64", .linux, .musl),
             .optimize = .ReleaseSmall,
         });
-        gen.unwind_tables = false;
+        gen.root_module.unwind_tables = false;
         var d = AddDeps.create(b, gen, genCpackages);
         gen.step.dependOn(&d.step);
         gen.step.dependOn(peloaders_step);
         gen.step.dependOn(elfloaders_step);
+        gen.step.dependOn(dotnetloaders_step);
         b.installArtifact(gen);
     }
+
+    // ------------------------------------------------------------------
+    // test steps
+    // ------------------------------------------------------------------
+
+    const host_os = b.host.result.os.tag;
+    const is_linux = host_os == .linux;
+    const is_windows = host_os == .windows;
+    // Host tests must be runnable on the build machine. On Windows avoid a
+    // dependency on a locally installed MSVC toolchain by using the GNU ABI.
+    const unit_target: std.Build.ResolvedTarget = if (is_windows)
+        resolveTarget(b, "x86_64", .windows, .gnu)
+    else
+        b.host;
+
+    const test_unit_step = b.step("test-unit", "Run host unit tests");
+    addUnitTest(b, test_unit_step, "test/unit/struct_test.zig", unit_target, false);
+    addUnitTest(b, test_unit_step, "test/unit/dotnetabi_test.zig", unit_target, false);
+    addUnitTest(b, test_unit_step, "test/unit/args_test.zig", unit_target, false);
+    addUnitTest(b, test_unit_step, "test/unit/dotnetblob_test.zig", unit_target, false);
+    addUnitTest(b, test_unit_step, "test/unit/envelope_test.zig", unit_target, false);
+    addUnitTest(b, test_unit_step, "test/unit/netpe_test.zig", unit_target, false);
+    addUnitTest(b, test_unit_step, "test/unit/depack_test.zig", unit_target, true);
+
+    const test_static_step = b.step("test-static", "Check carved shellcode, relocations and imports");
+
+    // Compile-only ABI checks for the 32-bit and 64-bit Windows layouts.
+    inline for (&.{ "x86", "x86_64" }) |arch| {
+        const abi_obj = b.addObject(.{
+            .name = "abi-check-" ++ arch,
+            .root_source_file = b.path("test/unit/abi_check.zig"),
+            .target = resolveTarget(b, arch, .windows, .gnu),
+            .optimize = .Debug,
+        });
+        addSrcImports(b, &abi_obj.root_module);
+        test_static_step.dependOn(&abi_obj.step);
+    }
+
+    const check_shellcode = b.addExecutable(.{
+        .name = "check_shellcode",
+        .root_source_file = b.path("test/tools/check_shellcode.zig"),
+        .target = unit_target,
+        .optimize = .Debug,
+    });
+    const check_run = b.addRunArtifact(check_shellcode);
+    check_run.step.dependOn(b.getInstallStep());
+    inline for ([_][2][]const u8{
+        .{ "dotnetloader-x86.dll", "src/bin/dotnetloader32.sc" },
+        .{ "dotnetloader-x86_64.dll", "src/bin/dotnetloader64.sc" },
+        .{ "peloader-x86.dll", "src/bin/peloader32.sc" },
+        .{ "peloader-x86_64.dll", "src/bin/peloader64.sc" },
+    }) |pair| {
+        check_run.addArg(b.getInstallPath(.bin, pair[0]));
+        check_run.addArg(b.pathFromRoot(pair[1]));
+    }
+    test_static_step.dependOn(&check_run.step);
+
+    const inspect_sc = b.addExecutable(.{
+        .name = "inspect_sc",
+        .root_source_file = b.path("test/tools/inspect_sc.zig"),
+        .target = unit_target,
+        .optimize = .Debug,
+    });
+    addSrcImports(b, &inspect_sc.root_module);
+    addApultra(inspect_sc);
+
+    const test_gen_step = b.step("test-gen", "Test generator CLI, branches and envelopes");
+    const test_elf_step = b.step("test-elf", "Generate and execute the ELF end-to-end test");
+
+    if (is_linux) {
+        const gen_run = b.addSystemCommand(&.{"bash"});
+        gen_run.addArg(b.pathFromRoot("test/scripts/run_linux.sh"));
+        gen_run.addArg("gen");
+        gen_run.addArg(b.getInstallPath(.bin, "zigdonut"));
+        gen_run.addArtifactArg(inspect_sc);
+        gen_run.addArg(b.getInstallPath(.bin, "elfscloader"));
+        gen_run.addArg(b.getInstallPath(.bin, "test_elf"));
+        gen_run.addArg(b.pathFromRoot("."));
+        gen_run.addArg(b.pathFromRoot("zig-cache/test/gen"));
+        gen_run.step.dependOn(b.getInstallStep());
+        test_gen_step.dependOn(&gen_run.step);
+
+        const elf_run = b.addSystemCommand(&.{"bash"});
+        elf_run.addArg(b.pathFromRoot("test/scripts/run_linux.sh"));
+        elf_run.addArg("elf");
+        elf_run.addArg(b.getInstallPath(.bin, "zigdonut"));
+        elf_run.addArtifactArg(inspect_sc);
+        elf_run.addArg(b.getInstallPath(.bin, "elfscloader"));
+        elf_run.addArg(b.getInstallPath(.bin, "test_elf"));
+        elf_run.addArg(b.pathFromRoot("."));
+        elf_run.addArg(b.pathFromRoot("zig-cache/test/elf"));
+        elf_run.step.dependOn(b.getInstallStep());
+        test_elf_step.dependOn(&elf_run.step);
+    } else {
+        addSkip(b, test_gen_step, "SKIP: test-gen requires a Linux host", is_windows);
+        addSkip(b, test_elf_step, "SKIP: test-elf requires a Linux host", is_windows);
+    }
+
+    const test_step = b.step("test", "Run unit, static and end-to-end tests");
+    test_step.dependOn(test_unit_step);
+    test_step.dependOn(test_static_step);
+    if (is_linux) {
+        test_step.dependOn(test_gen_step);
+        test_step.dependOn(test_elf_step);
+    }
+
+    const runners_step = b.step("runners", "Build Windows shellcode test runners");
+    inline for (&.{ .{ "x86", "32" }, .{ "x86_64", "64" } }) |t| {
+        const runner = b.addExecutable(.{
+            .name = "runner" ++ t[1],
+            .target = resolveTarget(b, t[0], .windows, .gnu),
+            .optimize = .ReleaseSmall,
+        });
+        runner.addCSourceFile(.{ .file = b.path("test/tools/runner.c"), .flags = &.{"-D_WIN32_WINNT=0x0601"} });
+        runner.linkLibC();
+        const runner_install = b.addInstallArtifact(runner, .{});
+        runners_step.dependOn(&runner_install.step);
+    }
+
+    const test_win_step = b.step("test-win", "Run Windows PE/.NET end-to-end tests");
+    if (is_windows) {
+        const win_run = b.addSystemCommand(&.{ "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File" });
+        win_run.addArg(b.pathFromRoot("test/scripts/run_windows.ps1"));
+        win_run.addArg("-Generator");
+        win_run.addArg(b.getInstallPath(.bin, "zigdonut.exe"));
+        win_run.addArg("-Runner32");
+        win_run.addArg(b.getInstallPath(.bin, "runner32.exe"));
+        win_run.addArg("-Runner64");
+        win_run.addArg(b.getInstallPath(.bin, "runner64.exe"));
+        win_run.addArg("-Root");
+        win_run.addArg(b.pathFromRoot("."));
+        win_run.addArg("-OutDir");
+        win_run.addArg(b.pathFromRoot("zig-cache/test/win"));
+        win_run.step.dependOn(b.getInstallStep());
+        win_run.step.dependOn(runners_step);
+        test_win_step.dependOn(&win_run.step);
+    } else {
+        addSkip(b, test_win_step, "SKIP: test-win requires a Windows host", is_windows);
+    }
+
+    const test_all_step = b.step("test-all", "Run test and test-win");
+    test_all_step.dependOn(test_step);
+    test_all_step.dependOn(test_win_step);
+}
+
+/// Resolve a cross-compilation target from an arch name and OS/ABI pair.
+fn resolveTarget(
+    b: *std.Build,
+    comptime arch: []const u8,
+    comptime os_tag: std.Target.Os.Tag,
+    comptime abi: std.Target.Abi,
+) std.Build.ResolvedTarget {
+    const cpu_arch: std.Target.Cpu.Arch = if (std.mem.eql(u8, arch, "x86")) .x86 else .x86_64;
+    return b.resolveTargetQuery(.{
+        .cpu_arch = cpu_arch,
+        .os_tag = os_tag,
+        .abi = abi,
+    });
+}
+
+fn addApultra(obj: *std.Build.Step.Compile) void {
+    const b = obj.step.owner;
+    obj.addIncludePath(b.path("deps/apultra1.4.8/inc"));
+    obj.addCSourceFiles(.{
+        .files = &.{
+            "deps/apultra1.4.8/src/divsufsort.c",
+            "deps/apultra1.4.8/src/divsufsort_utils.c",
+            "deps/apultra1.4.8/src/expand.c",
+            "deps/apultra1.4.8/src/matchfinder.c",
+            "deps/apultra1.4.8/src/shrink.c",
+            "deps/apultra1.4.8/src/sssort.c",
+            "deps/apultra1.4.8/src/trsort.c",
+        },
+        .flags = &.{"-std=gnu99"},
+    });
+    obj.linkLibC();
+}
+
+/// Map the project's `src/` files as anonymous modules so test roots can
+/// `@import("struct")` etc. instead of escaping their module directory.
+fn addSrcImports(b: *std.Build, module: *std.Build.Module) void {
+    inline for (.{ "args", "depack", "dotnetabi", "dotnetblob", "envelope", "netpe", "struct" }) |name| {
+        module.addAnonymousImport(name, .{
+            .root_source_file = b.path("src/" ++ name ++ ".zig"),
+        });
+    }
+}
+
+fn addUnitTest(
+    b: *std.Build,
+    root_step: *std.Build.Step,
+    path: []const u8,
+    target: std.Build.ResolvedTarget,
+    with_apultra: bool,
+) void {
+    const t = b.addTest(.{
+        .name = std.fs.path.stem(path),
+        .root_source_file = b.path(path),
+        .target = target,
+        .optimize = .Debug,
+    });
+    addSrcImports(b, &t.root_module);
+    if (with_apultra) addApultra(t);
+    const run = b.addRunArtifact(t);
+    run.cwd = b.path(".");
+    run.setEnvironmentVariable("ZIGDONUT_TESTDATA", b.pathFromRoot("testdata"));
+    root_step.dependOn(&run.step);
+}
+
+fn addSkip(b: *std.Build, step: *std.Build.Step, message: []const u8, windows: bool) void {
+    const cmd = b.fmt("echo {s}", .{message});
+    const run = if (windows)
+        b.addSystemCommand(&.{ "cmd", "/c", cmd })
+    else
+        b.addSystemCommand(&.{ "sh", "-c", cmd });
+    step.dependOn(&run.step);
 }
 
 const st = @import("src/struct.zig");
 
 fn getNt(base: *anyopaque) *anyopaque {
-    var dos: *st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(base));
+    const dos: *st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(base));
     return @ptrFromInt(@intFromPtr(base) + @as(u32, @bitCast(dos.e_lfanew)));
 }
 
 fn rva2ofs(comptime T: type, base: *anyopaque, rva: usize, is64: bool) T {
-    var nt = getNt(base);
+    const nt = getNt(base);
 
     var sh: [*c]st.IMAGE_SECTION_HEADER = undefined;
     var shNum: usize = 0;
@@ -166,7 +427,7 @@ fn rva2ofs(comptime T: type, base: *anyopaque, rva: usize, is64: bool) T {
         }
     }
     std.debug.assert(ofs != 0);
-    var ptr = @intFromPtr(base) + ofs;
+    const ptr = @intFromPtr(base) + ofs;
     return switch (@typeInfo(T)) {
         .Pointer => {
             return @as(T, @ptrFromInt(ptr));
@@ -183,62 +444,58 @@ fn rva2ofs(comptime T: type, base: *anyopaque, rva: usize, is64: bool) T {
     };
 }
 
-fn genShellCode(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerror!void {
+fn genShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror!void {
     _ = prog_node;
-    const c = @fieldParentPtr(GenShellCode, "step", step);
+    const c: *GenShellCode = @fieldParentPtr("step", step);
     const allocator = step.owner.allocator;
-    const is64 = c.install.artifact.target.cpu_arch == .x86_64;
-    const shellcodePath = std.mem.concat(
-        allocator,
-        u8,
-        &.{ "src/bin/", if (is64) "peloader64.sc" else "peloader32.sc" },
-    ) catch unreachable;
-    defer allocator.free(shellcodePath);
+    const is64 = c.install.artifact.root_module.resolved_target.?.result.cpu.arch == .x86_64;
+    const shellcodePath = c.sc_path;
 
     {
-        var dir = std.fs.cwd().openDir(step.owner.lib_dir, .{}) catch unreachable;
-        defer dir.close();
-        var inst = dir.readFileAllocOptions(
+        // Read the freshly built artifact directly instead of relying on where
+        // the install step put it (0.13 installs Windows DLLs under bin/).
+        const inst_path = c.install.artifact.getEmittedBin().getPath2(step.owner, step);
+        const inst = std.fs.cwd().readFileAllocOptions(
             allocator,
-            c.install.dest_sub_path,
+            inst_path,
             1024 * 64,
             null,
             16,
             null,
         ) catch unreachable;
         // get shellcode by resolve go goEnd symbol
-        var nt = getNt(inst.ptr);
+        const nt = getNt(inst.ptr);
         var rva: u32 = 0;
         if (is64) {
-            var nt64: *st.IMAGE_NT_HEADERS64 = @alignCast(@ptrCast(nt));
+            const nt64: *st.IMAGE_NT_HEADERS64 = @alignCast(@ptrCast(nt));
             rva = nt64.OptionalHeader.DataDirectory[st.IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
         } else {
-            var nt32: *st.IMAGE_NT_HEADERS32 = @alignCast(@ptrCast(nt));
+            const nt32: *st.IMAGE_NT_HEADERS32 = @alignCast(@ptrCast(nt));
             rva = nt32.OptionalHeader.DataDirectory[st.IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
         }
 
         std.debug.assert(rva != 0);
-        var exp = rva2ofs(*st.IMAGE_EXPORT_DIRECTORY, inst.ptr, rva, is64);
-        var cnt = exp.NumberOfNames;
+        const exp = rva2ofs(*align(1) st.IMAGE_EXPORT_DIRECTORY, inst.ptr, rva, is64);
+        const cnt = exp.NumberOfNames;
         std.debug.assert(cnt != 0);
-        var adr = rva2ofs([*c]align(1) u32, inst.ptr, exp.AddressOfFunctions, is64);
-        var sym = rva2ofs([*c]align(1) u32, inst.ptr, exp.AddressOfNames, is64);
-        var ord = rva2ofs([*c]align(1) u16, inst.ptr, exp.AddressOfNameOrdinals, is64);
+        const adr = rva2ofs([*c]align(1) u32, inst.ptr, exp.AddressOfFunctions, is64);
+        const sym = rva2ofs([*c]align(1) u32, inst.ptr, exp.AddressOfNames, is64);
+        const ord = rva2ofs([*c]align(1) u16, inst.ptr, exp.AddressOfNameOrdinals, is64);
         var goFn: [*c]u8 = undefined;
         var fnLen: usize = undefined;
         for (0..cnt) |i| {
-            var sym_ = std.mem.sliceTo(rva2ofs([*c]u8, inst.ptr, sym[i], is64), 0);
-            var adr_ = rva2ofs(usize, inst.ptr, adr[ord[i]], is64);
+            const sym_ = std.mem.sliceTo(rva2ofs([*c]u8, inst.ptr, sym[i], is64), 0);
+            const adr_ = rva2ofs(usize, inst.ptr, adr[ord[i]], is64);
             if (std.mem.eql(u8, sym_, "go")) {
                 goFn = @ptrFromInt(adr_);
             } else if (std.mem.eql(u8, sym_, "goEnd")) {
                 fnLen = adr_ - @as(usize, @intFromPtr(goFn));
             }
         }
-        var shellcode = goFn[0..fnLen];
+        const shellcode = goFn[0..fnLen];
 
         // write shellcode
-        std.fs.cwd().writeFile(shellcodePath, shellcode) catch unreachable;
+        std.fs.cwd().writeFile(.{ .sub_path = shellcodePath, .data = shellcode }) catch unreachable;
     }
 }
 
@@ -246,7 +503,8 @@ fn genShellCode(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerror!v
 const GenShellCode = struct {
     step: std.Build.Step,
     install: *std.Build.Step.InstallArtifact,
-    fn create(owner: *std.Build, install: *std.Build.Step.InstallArtifact) *GenShellCode {
+    sc_path: []const u8,
+    fn create(owner: *std.Build, install: *std.Build.Step.InstallArtifact, sc_path: []const u8) *GenShellCode {
         const self = owner.allocator.create(GenShellCode) catch unreachable;
 
         self.* = .{
@@ -257,25 +515,26 @@ const GenShellCode = struct {
                 .makeFn = genShellCode,
             }),
             .install = install,
+            .sc_path = sc_path,
         };
         self.step.dependOn(&install.step);
         return self;
     }
 };
 
-fn genElfShellCode(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerror!void {
+fn genElfShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror!void {
     _ = prog_node;
-    const c = @fieldParentPtr(GenElfShellCode, "step", step);
+    const c: *GenElfShellCode = @fieldParentPtr("step", step);
     const allocator = step.owner.allocator;
 
     const shellcodePath = "src/bin/elfloader64.sc";
 
     {
-        var dir = std.fs.cwd().openDir(step.owner.lib_dir, .{}) catch unreachable;
-        defer dir.close();
-        var inst = dir.readFileAllocOptions(
+        // Read the freshly built artifact directly (see genShellCode).
+        const inst_path = c.install.artifact.getEmittedBin().getPath2(step.owner, step);
+        const inst = std.fs.cwd().readFileAllocOptions(
             allocator,
-            c.install.dest_sub_path,
+            inst_path,
             1024 * 64,
             null,
             16,
@@ -283,8 +542,8 @@ fn genElfShellCode(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerro
         ) catch unreachable;
 
         // Parse ELF to find go and goEnd symbols via .dynsym
-        var eh: *st.Elf64_Ehdr = @ptrCast(@alignCast(inst.ptr));
-        var phdrs: [*c]st.Elf64_Phdr = @ptrCast(@alignCast(inst.ptr + @as(usize, @intCast(eh.e_phoff))));
+        const eh: *st.Elf64_Ehdr = @ptrCast(@alignCast(inst.ptr));
+        const phdrs: [*c]st.Elf64_Phdr = @ptrCast(@alignCast(inst.ptr + @as(usize, @intCast(eh.e_phoff))));
 
         // Find PT_DYNAMIC
         var dyn_offset: u64 = 0;
@@ -299,8 +558,8 @@ fn genElfShellCode(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerro
         std.debug.assert(dyn_offset != 0);
 
         // Parse dynamic entries to find DT_SYMTAB, DT_STRTAB, DT_GNU_HASH
-        var dyn: [*c]st.Elf64_Dyn = @ptrCast(@alignCast(inst.ptr + @as(usize, @intCast(dyn_offset))));
-        var dyn_cnt: usize = @intCast(dyn_size / @sizeOf(st.Elf64_Dyn));
+        const dyn: [*c]st.Elf64_Dyn = @ptrCast(@alignCast(inst.ptr + @as(usize, @intCast(dyn_offset))));
+        const dyn_cnt: usize = @intCast(dyn_size / @sizeOf(st.Elf64_Dyn));
 
         var symtab_vaddr: u64 = 0;
         var strtab_vaddr: u64 = 0;
@@ -334,20 +593,20 @@ fn genElfShellCode(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerro
         var nsyms: u32 = 0;
         if (hash_vaddr != 0) {
             // DT_HASH: nchain field is at offset 4
-            var hash_ptr: [*c]align(1) u32 = elfVaddr2FileOff([*c]align(1) u32, inst.ptr, hash_vaddr, phdrs, eh.e_phnum);
+            const hash_ptr: [*c]align(1) u32 = elfVaddr2FileOff([*c]align(1) u32, inst.ptr, hash_vaddr, phdrs, eh.e_phnum);
             nsyms = hash_ptr[1]; // nchain
         } else if (gnu_hash_vaddr != 0) {
             // DT_GNU_HASH for ELF64
             // Header: nbuckets(u32), symoffset(u32), bloom_size(u32), bloom_shift(u32)
             // Then: bloom[bloom_size] as u64, buckets[nbuckets] as u32, chains[] as u32
-            var gnu_hash_ptr: [*c]align(1) u32 = elfVaddr2FileOff([*c]align(1) u32, inst.ptr, gnu_hash_vaddr, phdrs, eh.e_phnum);
-            var nbuckets = gnu_hash_ptr[0];
-            var symoffset = gnu_hash_ptr[1];
-            var bloom_size = gnu_hash_ptr[2];
+            const gnu_hash_ptr: [*c]align(1) u32 = elfVaddr2FileOff([*c]align(1) u32, inst.ptr, gnu_hash_vaddr, phdrs, eh.e_phnum);
+            const nbuckets = gnu_hash_ptr[0];
+            const symoffset = gnu_hash_ptr[1];
+            const bloom_size = gnu_hash_ptr[2];
             // bloom filter entries are u64 for ELF64
-            var bloom_end: usize = @intFromPtr(gnu_hash_ptr) + 16 + bloom_size * @sizeOf(u64);
-            var buckets: [*c]align(1) u32 = @ptrFromInt(bloom_end);
-            var chains: [*c]align(1) u32 = @ptrFromInt(bloom_end + nbuckets * @sizeOf(u32));
+            const bloom_end: usize = @intFromPtr(gnu_hash_ptr) + 16 + bloom_size * @sizeOf(u64);
+            const buckets: [*c]align(1) u32 = @ptrFromInt(bloom_end);
+            const chains: [*c]align(1) u32 = @ptrFromInt(bloom_end + nbuckets * @sizeOf(u32));
 
             // Find max bucket value
             var max_sym: u32 = 0;
@@ -368,24 +627,24 @@ fn genElfShellCode(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerro
         }
         std.debug.assert(nsyms != 0);
 
-        var symtab: [*c]align(1) Dynsym64 = elfVaddr2FileOff([*c]align(1) Dynsym64, inst.ptr, symtab_vaddr, phdrs, eh.e_phnum);
-        var strtab: [*c]align(1) u8 = elfVaddr2FileOff([*c]align(1) u8, inst.ptr, strtab_vaddr, phdrs, eh.e_phnum);
+        const symtab: [*c]align(1) Dynsym64 = elfVaddr2FileOff([*c]align(1) Dynsym64, inst.ptr, symtab_vaddr, phdrs, eh.e_phnum);
+        const strtab: [*c]align(1) u8 = elfVaddr2FileOff([*c]align(1) u8, inst.ptr, strtab_vaddr, phdrs, eh.e_phnum);
 
         var goFn: [*c]u8 = undefined;
         var fnLen: usize = undefined;
         for (0..nsyms) |i| {
-            var name: [*c]u8 = @ptrFromInt(@intFromPtr(strtab) + symtab[i].st_name);
-            var nameSlice = std.mem.sliceTo(name, 0);
+            const name: [*c]u8 = @ptrFromInt(@intFromPtr(strtab) + symtab[i].st_name);
+            const nameSlice = std.mem.sliceTo(name, 0);
             if (std.mem.eql(u8, nameSlice, "go")) {
                 goFn = elfVaddr2FileOff([*c]u8, inst.ptr, symtab[i].st_value, phdrs, eh.e_phnum);
             } else if (std.mem.eql(u8, nameSlice, "goEnd")) {
                 fnLen = @intFromPtr(elfVaddr2FileOff([*c]u8, inst.ptr, symtab[i].st_value, phdrs, eh.e_phnum)) - @intFromPtr(goFn);
             }
         }
-        var shellcode = goFn[0..fnLen];
+        const shellcode = goFn[0..fnLen];
 
         // write shellcode
-        std.fs.cwd().writeFile(shellcodePath, shellcode) catch unreachable;
+        std.fs.cwd().writeFile(.{ .sub_path = shellcodePath, .data = shellcode }) catch unreachable;
     }
 }
 
@@ -393,8 +652,8 @@ fn elfVaddr2FileOff(comptime T: type, base: [*c]u8, vaddr: u64, phdrs: [*c]st.El
     for (0..phnum) |i| {
         if (phdrs[i].p_type == st.PT_LOAD) {
             if (vaddr >= phdrs[i].p_vaddr and vaddr < phdrs[i].p_vaddr + phdrs[i].p_memsz) {
-                var offset = vaddr - phdrs[i].p_vaddr + phdrs[i].p_offset;
-                var ptr = @intFromPtr(base) + @as(usize, @intCast(offset));
+                const offset = vaddr - phdrs[i].p_vaddr + phdrs[i].p_offset;
+                const ptr = @intFromPtr(base) + @as(usize, @intCast(offset));
                 return switch (@typeInfo(T)) {
                     .Pointer => @as(T, @ptrFromInt(ptr)),
                     .Int => @as(T, @intCast(ptr)),
@@ -448,31 +707,31 @@ const genCpackages: []const CPackage = &.{
     },
 };
 
-fn addDeps(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerror!void {
+fn addDeps(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror!void {
     _ = prog_node;
-    const self = @fieldParentPtr(AddDeps, "step", step);
+    const self: *AddDeps = @fieldParentPtr("step", step);
     const cpackages = self.packages;
     const exe = self.exe;
     const b = step.owner;
     for (cpackages) |cpkg| {
         if (cpkg.os) |os| {
-            if (os != exe.target.getOsTag()) {
+            if (os != exe.root_module.resolved_target.?.result.os.tag) {
                 continue;
             }
         }
-        if (exe.target.isWindows()) {
+        if (exe.root_module.resolved_target.?.result.os.tag == .windows) {
             // 链接windows库
             for (cpkg.windows_libs) |lib| {
                 exe.linkSystemLibrary(lib);
             }
         }
         for (cpkg.c_include_dirs) |inc| {
-            var path = b.pathJoin(&.{ cpkg.directory, inc });
+            const path = b.pathJoin(&.{ cpkg.directory, inc });
 
-            exe.addIncludePath(std.build.LazyPath.relative(path));
+            exe.addIncludePath(b.path(path));
         }
-        var srcpath = b.pathJoin(&.{ cpkg.directory, cpkg.c_source_dir });
-        var dir = std.fs.cwd().openIterableDir(srcpath, .{}) catch unreachable;
+        const srcpath = b.pathJoin(&.{ cpkg.directory, cpkg.c_source_dir });
+        var dir = std.fs.cwd().openDir(srcpath, .{ .iterate = true }) catch unreachable;
         defer dir.close();
         var walker = dir.walk(b.allocator) catch unreachable;
         defer walker.deinit();
@@ -483,8 +742,8 @@ fn addDeps(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerror!void {
                 fileList.append(b.pathJoin(&.{ srcpath, entry.path })) catch unreachable;
             }
         }
-        var files = fileList.toOwnedSlice() catch unreachable;
-        exe.addCSourceFiles(files, cpkg.c_source_flags);
+        const files = fileList.toOwnedSlice() catch unreachable;
+        exe.addCSourceFiles(.{ .files = files, .flags = cpkg.c_source_flags });
         defer fileList.deinit();
     }
     exe.linkLibC();
@@ -493,9 +752,9 @@ fn addDeps(step: *std.Build.Step, prog_node: *std.Progress.Node) anyerror!void {
 /// add c package delay
 const AddDeps = struct {
     step: std.Build.Step,
-    exe: *std.Build.LibExeObjStep,
+    exe: *std.Build.Step.Compile,
     packages: []const CPackage,
-    fn create(owner: *std.Build, exe: *std.Build.LibExeObjStep, packages: []const CPackage) *AddDeps {
+    fn create(owner: *std.Build, exe: *std.Build.Step.Compile, packages: []const CPackage) *AddDeps {
         const self = owner.allocator.create(AddDeps) catch unreachable;
 
         self.* = .{

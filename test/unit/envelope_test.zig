@@ -1,0 +1,173 @@
+const std = @import("std");
+const env = @import("envelope");
+
+const allocator = std.testing.allocator;
+
+fn rd32(p: []const u8, off: usize) u32 {
+    return @as(u32, p[off]) |
+        (@as(u32, p[off + 1]) << 8) |
+        (@as(u32, p[off + 2]) << 16) |
+        (@as(u32, p[off + 3]) << 24);
+}
+
+fn makeKey(byte: u8) [env.key_len]u8 {
+    var key: [env.key_len]u8 = undefined;
+    @memset(&key, byte);
+    return key;
+}
+
+fn encodeCase(kind: env.Kind, is64: bool, wipe: bool, rawlen: usize, payload: []const u8, loader: []const u8) ![]u8 {
+    var key = makeKey(0x11);
+    const payload_copy = try allocator.dupe(u8, payload);
+    defer allocator.free(payload_copy);
+
+    const total = env.encodedLen(kind, payload.len, loader.len, is64);
+    const buf = try allocator.alloc(u8, total);
+    errdefer allocator.free(buf);
+    _ = try env.encode(buf, kind, rawlen, payload_copy, &key, wipe, loader, is64);
+    return buf;
+}
+
+test "PE x64 envelope layout and round-trip" {
+    const payload = [_]u8{ 1, 2, 3 };
+    const loader = [_]u8{ 0xAA, 0xBB };
+    const sc = try encodeCase(.pe, true, false, 0x1000, &payload, &loader);
+    defer allocator.free(sc);
+
+    try std.testing.expectEqual(@as(usize, 142 + payload.len + 1 + loader.len), sc.len);
+    try std.testing.expectEqual(@as(u8, 0xE8), sc[0]);
+    try std.testing.expectEqual(@as(u32, 137 + payload.len), rd32(sc, 1));
+    try std.testing.expectEqual(@as(u32, 0x1000), rd32(sc, 5));
+    try std.testing.expectEqual(@as(u32, payload.len), rd32(sc, 9));
+    for (sc[13..141]) |byte| try std.testing.expectEqual(@as(u8, 0x11), byte);
+    try std.testing.expectEqual(@as(u8, 0), sc[141]);
+    try std.testing.expectEqual(@as(u8, payload[0] ^ 0x11), sc[142]);
+    try std.testing.expectEqual(@as(u8, 0x59), sc[142 + payload.len]);
+    try std.testing.expectEqualSlices(u8, &loader, sc[143 + payload.len ..]);
+
+    const parsed = try env.parse(sc);
+    try std.testing.expectEqual(env.Kind.pe, parsed.kind);
+    try std.testing.expect(parsed.is64);
+    try std.testing.expectEqual(@as(usize, 0x1000), parsed.rawlen);
+    try std.testing.expectEqual(payload.len, parsed.packlen);
+    try std.testing.expectEqual(@as(u8, 0), parsed.wipe.?);
+    try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
+
+    var decoded: [payload.len]u8 = undefined;
+    for (parsed.payload, 0..) |byte, i| decoded[i] = byte ^ parsed.key[i & 127];
+    try std.testing.expectEqualSlices(u8, &payload, &decoded);
+}
+
+test "PE x86 envelope has pop edx / push ecx / push edx trailer" {
+    const payload = [_]u8{ 9, 8, 7, 6 };
+    const loader = [_]u8{0xCC};
+    const sc = try encodeCase(.pe, false, true, 0x2000, &payload, &loader);
+    defer allocator.free(sc);
+
+    const trailer = 142 + payload.len;
+    try std.testing.expectEqual(@as(u8, 0x59), sc[trailer]);
+    try std.testing.expectEqual(@as(u8, 0x5A), sc[trailer + 1]);
+    try std.testing.expectEqual(@as(u8, 0x51), sc[trailer + 2]);
+    try std.testing.expectEqual(@as(u8, 0x52), sc[trailer + 3]);
+    try std.testing.expectEqualSlices(u8, &loader, sc[trailer + 4 ..]);
+
+    const parsed = try env.parse(sc);
+    try std.testing.expectEqual(env.Kind.pe, parsed.kind);
+    try std.testing.expect(!parsed.is64);
+    try std.testing.expectEqual(@as(u8, 1), parsed.wipe.?);
+    try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
+}
+
+test "ELF envelope layout and round-trip" {
+    const payload = [_]u8{ 4, 5, 6 };
+    const loader = [_]u8{ 0x41, 0x42, 0x43 };
+    const sc = try encodeCase(.elf, true, false, 0x3000, &payload, &loader);
+    defer allocator.free(sc);
+
+    try std.testing.expectEqual(@as(usize, 141 + payload.len + 2 + loader.len), sc.len);
+    try std.testing.expectEqual(@as(u8, 0xE8), sc[0]);
+    try std.testing.expectEqual(@as(u32, 136 + payload.len), rd32(sc, 1));
+    try std.testing.expectEqual(@as(u32, 0x3000), rd32(sc, 5));
+    try std.testing.expectEqual(@as(u32, payload.len), rd32(sc, 9));
+    try std.testing.expectEqual(@as(u8, 0x41), sc[141 + payload.len]);
+    try std.testing.expectEqual(@as(u8, 0x58), sc[142 + payload.len]);
+    try std.testing.expectEqualSlices(u8, &loader, sc[143 + payload.len ..]);
+
+    const parsed = try env.parse(sc);
+    try std.testing.expectEqual(env.Kind.elf, parsed.kind);
+    try std.testing.expect(parsed.is64);
+    try std.testing.expectEqual(@as(?u8, null), parsed.wipe);
+    try std.testing.expectEqual(@as(usize, 0x3000), parsed.rawlen);
+    try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
+}
+
+test "encodedLen matches encode for common sizes" {
+    const loader = [_]u8{ 1, 2, 3, 4 };
+    const sizes = [_]usize{ 1, 2, 16, 255, 4096 };
+    for (sizes) |n| {
+        const payload = try allocator.alloc(u8, n);
+        defer allocator.free(payload);
+        @memset(payload, 0x5A);
+
+        inline for (.{ true, false }) |is64| {
+            var key = makeKey(0);
+            const total = env.encodedLen(.pe, n, loader.len, is64);
+            const buf = try allocator.alloc(u8, total);
+            defer allocator.free(buf);
+            const payload_copy = try allocator.dupe(u8, payload);
+            defer allocator.free(payload_copy);
+            const sc = try env.encode(buf, .pe, n, payload_copy, &key, false, &loader, is64);
+            try std.testing.expectEqual(total, sc.len);
+        }
+
+        var key = makeKey(0);
+        const elf_total = env.encodedLen(.elf, n, loader.len, true);
+        const elf_buf = try allocator.alloc(u8, elf_total);
+        defer allocator.free(elf_buf);
+        const payload_copy = try allocator.dupe(u8, payload);
+        defer allocator.free(payload_copy);
+        const elf_sc = try env.encode(elf_buf, .elf, n, payload_copy, &key, false, &loader, true);
+        try std.testing.expectEqual(elf_total, elf_sc.len);
+    }
+}
+
+test "parse rejects malformed envelopes" {
+    const payload = [_]u8{ 1, 2, 3 };
+    const loader = [_]u8{0xAA};
+    const sc = try encodeCase(.pe, true, false, 10, &payload, &loader);
+    defer allocator.free(sc);
+
+    try std.testing.expectError(error.TooSmall, env.parse(sc[0..10]));
+
+    const bad_call = try allocator.dupe(u8, sc);
+    defer allocator.free(bad_call);
+    bad_call[0] = 0x90;
+    try std.testing.expectError(error.BadCall, env.parse(bad_call));
+
+    const bad_inst = try allocator.dupe(u8, sc);
+    defer allocator.free(bad_inst);
+    bad_inst[1] +%= 1;
+    try std.testing.expectError(error.BadInstLen, env.parse(bad_inst));
+
+    const bad_trailer = try allocator.dupe(u8, sc);
+    defer allocator.free(bad_trailer);
+    bad_trailer[142 + payload.len] = 0x90;
+    try std.testing.expectError(error.BadTrailer, env.parse(bad_trailer));
+
+    const zero_pack = try allocator.dupe(u8, sc);
+    defer allocator.free(zero_pack);
+    zero_pack[9] = 0;
+    try std.testing.expectError(error.BadPackLen, env.parse(zero_pack));
+
+    const truncated = try allocator.dupe(u8, sc[0 .. sc.len - 1]);
+    defer allocator.free(truncated);
+    try std.testing.expectError(error.Truncated, env.parse(truncated));
+}
+
+test "encode rejects a too-small output buffer" {
+    var key = makeKey(0);
+    var payload = [_]u8{1};
+    var loader = [_]u8{2};
+    var buf: [10]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, env.encode(&buf, .pe, 1, &payload, &key, false, &loader, true));
+}

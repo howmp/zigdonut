@@ -5,8 +5,8 @@ pub const struct_APDSTATE = extern struct {
     bitcount: c_uint,
 };
 pub inline fn aP_depack(arg_source: ?*const anyopaque, arg_destination: ?*anyopaque) void {
-    var source = arg_source;
-    var destination = arg_destination;
+    const source = arg_source;
+    const destination = arg_destination;
     var ud: struct_APDSTATE = undefined;
     var offs: c_uint = undefined;
     var len: c_uint = undefined;
@@ -131,7 +131,7 @@ pub inline fn aP_depack(arg_source: ?*const anyopaque, arg_destination: ?*anyopa
     }
 }
 inline fn aP_getbit(arg_ud: [*c]struct_APDSTATE) c_uint {
-    var ud = arg_ud;
+    const ud = arg_ud;
     var bit: c_uint = undefined;
     if (!((blk: {
         const ref = &ud.*.bitcount;
@@ -152,7 +152,7 @@ inline fn aP_getbit(arg_ud: [*c]struct_APDSTATE) c_uint {
     return bit;
 }
 inline fn aP_getgamma(arg_ud: [*c]struct_APDSTATE) c_uint {
-    var ud = arg_ud;
+    const ud = arg_ud;
     var result: c_uint = 1;
     while (true) {
         result = (result << @intCast(1)) +% aP_getbit(ud);

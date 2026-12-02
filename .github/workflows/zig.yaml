@@ -1,36 +1,83 @@
-name: Go
+name: CI
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+  pull_request:
+  workflow_dispatch:
 
 jobs:
-  build:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Zig 0.13.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: "0.13.0"
+
+      - name: Versions
+        run: |
+          zig version
+          python3 --version
+          command -v mcs || echo "mcs not installed; .NET blob cases will SKIP"
+
+      - name: Build
+        run: zig build
+
+      - name: Test
+        run: zig build test
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-test-logs
+          path: zig-cache/test
+          if-no-files-found: ignore
+
+  windows:
     runs-on: windows-latest
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Set up ziglang
-      uses: mlugg/setup-zig@v1
-      with:
-        version: '0.11.0'
+      - name: Set up Zig 0.13.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: "0.13.0"
 
-    - name: Build
-      run: | 
-        zig build
-        dir .\src\bin\
+      - name: Versions
+        run: |
+          zig version
+          if (Test-Path "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe") {
+            Write-Host "csc v4 found"
+          } else {
+            Write-Host "csc v4 missing; .NET E2E will SKIP"
+          }
+        shell: pwsh
 
-    - name: Test
-      run: |
-        .\zig-out\bin\zigdonut.exe testpe\rusthello32.exe instance32
-        .\zig-out\bin\pedebug32.exe
-        .\zig-out\bin\zigdonut.exe testpe\rusthello64.exe instance64
-        .\zig-out\bin\pedebug64.exe
-        .\zig-out\bin\zigdonut.exe .\zig-out\bin\test_elf test_elf.sc
+      - name: Build
+        run: zig build
 
-    - name: Release
-      uses: softprops/action-gh-release@v1
-      if: startsWith(github.ref, 'refs/tags/')
-      with:
-        files: ./zig-out/bin/*
+      - name: Unit tests
+        run: zig build test-unit
+
+      - name: Static shellcode checks
+        run: zig build test-static
+
+      - name: PE and .NET E2E
+        run: zig build test-win
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-logs
+          path: zig-cache/test
+          if-no-files-found: ignore
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v1
+        with:
+          files: ./zig-out/bin/*

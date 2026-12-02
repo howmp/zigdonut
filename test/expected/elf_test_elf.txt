@@ -1,0 +1,6 @@
+argc = 2
+argv[0] = myarg1
+argv[1] = myarg2
+cwd = /tmp
+auxv: AT_PAGESZ
+auxv: AT_NULL

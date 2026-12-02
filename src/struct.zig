@@ -360,3 +360,31 @@ pub const AT_PHNUM: usize = 5;
 pub const AT_PAGESZ: usize = 6;
 pub const AT_ENTRY: usize = 9;
 pub const AT_RANDOM: usize = 25;
+
+// Compile-time layout contract for the structures used by the loaders and
+// generator. Host unit tests assert the same values; keeping them here also
+// protects the cross-compiled Windows/Linux artifacts.
+comptime {
+    if (@sizeOf(IMAGE_DOS_HEADER) != 64) @compileError("IMAGE_DOS_HEADER size");
+    if (@offsetOf(IMAGE_DOS_HEADER, "e_lfanew") != 0x3C) @compileError("IMAGE_DOS_HEADER.e_lfanew");
+    if (@sizeOf(IMAGE_FILE_HEADER) != 20) @compileError("IMAGE_FILE_HEADER size");
+    if (@sizeOf(IMAGE_SECTION_HEADER) != 40) @compileError("IMAGE_SECTION_HEADER size");
+    if (@sizeOf(IMAGE_DATA_DIRECTORY) != 8) @compileError("IMAGE_DATA_DIRECTORY size");
+    if (@sizeOf(IMAGE_EXPORT_DIRECTORY) != 40) @compileError("IMAGE_EXPORT_DIRECTORY size");
+    if (@sizeOf(IMAGE_OPTIONAL_HEADER32) != 224) @compileError("IMAGE_OPTIONAL_HEADER32 size");
+    if (@sizeOf(IMAGE_OPTIONAL_HEADER64) != 240) @compileError("IMAGE_OPTIONAL_HEADER64 size");
+    if (@sizeOf(IMAGE_NT_HEADERS32) != 248) @compileError("IMAGE_NT_HEADERS32 size");
+    if (@sizeOf(IMAGE_NT_HEADERS64) != 264) @compileError("IMAGE_NT_HEADERS64 size");
+    if (@offsetOf(IMAGE_OPTIONAL_HEADER32, "DataDirectory") != 96) @compileError("PE32 DataDirectory offset");
+    if (@offsetOf(IMAGE_OPTIONAL_HEADER64, "DataDirectory") != 112) @compileError("PE32+ DataDirectory offset");
+    if (@sizeOf(IMAGE_BASE_RELOCATION) != 8) @compileError("IMAGE_BASE_RELOCATION size");
+    if (@sizeOf(IMAGE_RELOC) != 2) @compileError("IMAGE_RELOC size");
+    if (@sizeOf(IMAGE_IMPORT_DESCRIPTOR) != 20) @compileError("IMAGE_IMPORT_DESCRIPTOR size");
+
+    if (@sizeOf(Elf64_Ehdr) != 64) @compileError("Elf64_Ehdr size");
+    if (@sizeOf(Elf64_Phdr) != 56) @compileError("Elf64_Phdr size");
+    if (@sizeOf(Elf64_Dyn) != 16) @compileError("Elf64_Dyn size");
+    if (@sizeOf(Elf64_Rela) != 24) @compileError("Elf64_Rela size");
+    if (@offsetOf(Elf64_Ehdr, "e_phoff") != 32) @compileError("Elf64_Ehdr.e_phoff");
+    if (@offsetOf(Elf64_Ehdr, "e_phnum") != 56) @compileError("Elf64_Ehdr.e_phnum");
+}

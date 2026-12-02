@@ -1,0 +1,100 @@
+//! Pure command-line parser for the generator.
+//!
+//! Kept free of libc/Windows dependencies so it can be unit tested on the host
+//! and reused by the cross-compiled generator.
+
+const std = @import("std");
+
+pub const Arch = enum { x86, x64 };
+
+pub const Options = struct {
+    wipe_header: bool = false,
+    arch: Arch = .x64,
+    cls: []const u8 = "",
+    method: []const u8 = "",
+    args: []const u8 = "",
+    runtime: []const u8 = "",
+    domain: []const u8 = "",
+    infile: [*:0]const u8 = "",
+    outfile: [*:0]const u8 = "",
+    help: bool = false,
+};
+
+pub const ParseError = error{
+    /// An option that needs a value was the last argument.
+    MissingValue,
+    /// Option name is not recognized.
+    UnknownOption,
+    /// -a value is neither x86 nor x64.
+    BadArch,
+    /// Exactly two positional arguments (infile, outfile) are required.
+    PositionalCount,
+    /// More than two positional arguments.
+    TooManyPositionals,
+    /// argv did not even contain the program name.
+    NoProgramName,
+};
+
+/// Parse `argv` (including the program name at index 0).
+///
+/// The returned string slices point into `argv`, so the caller must keep the
+/// argument storage alive for as long as the options are used.
+pub fn parse(argv: []const [*:0]const u8) ParseError!Options {
+    if (argv.len == 0) return error.NoProgramName;
+
+    var opts = Options{};
+    var pos: [2][*:0]const u8 = undefined;
+    var npos: usize = 0;
+
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const a = std.mem.span(argv[i]);
+
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            opts.help = true;
+            return opts;
+        }
+        if (std.mem.eql(u8, a, "-w")) {
+            opts.wipe_header = true;
+            continue;
+        }
+
+        if (a.len > 0 and a[0] == '-') {
+            if (i + 1 >= argv.len) return error.MissingValue;
+            const v = std.mem.span(argv[i + 1]);
+            i += 1;
+
+            if (std.mem.eql(u8, a, "-a")) {
+                if (std.mem.eql(u8, v, "x86")) {
+                    opts.arch = .x86;
+                } else if (std.mem.eql(u8, v, "x64")) {
+                    opts.arch = .x64;
+                } else {
+                    return error.BadArch;
+                }
+            } else if (std.mem.eql(u8, a, "-c")) {
+                opts.cls = v;
+            } else if (std.mem.eql(u8, a, "-m")) {
+                opts.method = v;
+            } else if (std.mem.eql(u8, a, "-p")) {
+                opts.args = v;
+            } else if (std.mem.eql(u8, a, "-r")) {
+                opts.runtime = v;
+            } else if (std.mem.eql(u8, a, "-d")) {
+                opts.domain = v;
+            } else {
+                return error.UnknownOption;
+            }
+            continue;
+        }
+
+        if (npos >= pos.len) return error.TooManyPositionals;
+        pos[npos] = argv[i];
+        npos += 1;
+    }
+
+    if (npos != pos.len) return error.PositionalCount;
+    opts.infile = pos[0];
+    opts.outfile = pos[1];
+    return opts;
+}

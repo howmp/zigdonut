@@ -1,0 +1,84 @@
+const std = @import("std");
+const cli = @import("args");
+
+fn expectString(expected: []const u8, actual: []const u8) !void {
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "defaults: infile outfile uses x64 and no wipe" {
+    const opts = try cli.parse(&.{ "zigdonut", "in.bin", "out.sc" });
+    try std.testing.expect(!opts.wipe_header);
+    try std.testing.expectEqual(cli.Arch.x64, opts.arch);
+    try expectString("in.bin", std.mem.span(opts.infile));
+    try expectString("out.sc", std.mem.span(opts.outfile));
+    try std.testing.expectEqualStrings("", opts.cls);
+    try std.testing.expectEqualStrings("", opts.method);
+    try std.testing.expectEqualStrings("", opts.args);
+    try std.testing.expectEqualStrings("", opts.runtime);
+    try std.testing.expectEqualStrings("", opts.domain);
+}
+
+test "-w sets wipe flag" {
+    const opts = try cli.parse(&.{ "zigdonut", "-w", "in.bin", "out.sc" });
+    try std.testing.expect(opts.wipe_header);
+}
+
+test "-a selects architecture" {
+    const x86 = try cli.parse(&.{ "zigdonut", "-a", "x86", "in.bin", "out.sc" });
+    try std.testing.expectEqual(cli.Arch.x86, x86.arch);
+    const x64 = try cli.parse(&.{ "zigdonut", "-a", "x64", "in.bin", "out.sc" });
+    try std.testing.expectEqual(cli.Arch.x64, x64.arch);
+}
+
+test "-c -m -p -r -d keep their values" {
+    const opts = try cli.parse(&.{
+        "zigdonut",
+        "-c",
+        "Demo.Lib",
+        "-m",
+        "Run",
+        "-p",
+        "a b",
+        "-r",
+        "v2.0.50727",
+        "-d",
+        "demo",
+        "in.dll",
+        "out.sc",
+    });
+    try std.testing.expectEqualStrings("Demo.Lib", opts.cls);
+    try std.testing.expectEqualStrings("Run", opts.method);
+    try std.testing.expectEqualStrings("a b", opts.args);
+    try std.testing.expectEqualStrings("v2.0.50727", opts.runtime);
+    try std.testing.expectEqualStrings("demo", opts.domain);
+}
+
+test "-h and --help stop parsing" {
+    const short = try cli.parse(&.{ "zigdonut", "-h", "ignored" });
+    try std.testing.expect(short.help);
+    const long = try cli.parse(&.{ "zigdonut", "--help" });
+    try std.testing.expect(long.help);
+}
+
+test "option without value is rejected" {
+    try std.testing.expectError(error.MissingValue, cli.parse(&.{ "zigdonut", "-w", "-c" }));
+    try std.testing.expectError(error.MissingValue, cli.parse(&.{ "zigdonut", "-p" }));
+}
+
+test "unknown option is rejected" {
+    try std.testing.expectError(error.UnknownOption, cli.parse(&.{ "zigdonut", "--nope", "in", "out" }));
+}
+
+test "wrong positional count is rejected" {
+    try std.testing.expectError(error.PositionalCount, cli.parse(&.{"zigdonut"}));
+    try std.testing.expectError(error.PositionalCount, cli.parse(&.{ "zigdonut", "in.bin" }));
+    try std.testing.expectError(error.TooManyPositionals, cli.parse(&.{ "zigdonut", "a", "b", "c" }));
+}
+
+test "bad -a value is rejected" {
+    try std.testing.expectError(error.BadArch, cli.parse(&.{ "zigdonut", "-a", "arm", "in", "out" }));
+}
+
+test "empty argv is rejected" {
+    try std.testing.expectError(error.NoProgramName, cli.parse(&.{}));
+}

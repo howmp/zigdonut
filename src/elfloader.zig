@@ -5,8 +5,8 @@ const elf = @import("struct.zig");
 const linux = std.os.linux;
 const string = []const u8;
 
-pub const std_options = struct {
-    pub const log_level = if (builtin.output_mode == .Exe) .info else .err;
+pub const std_options: std.Options = .{
+    .log_level = if (builtin.output_mode == .Exe) .info else .err,
 };
 
 // MAP_FAILED: mmap returns -1 on failure (as usize)
@@ -15,6 +15,12 @@ const MAP_FAILED_USIZE: usize = @bitCast(@as(isize, -1));
 // ============================================================
 // Raw syscall wrappers (inline, no libc dependency)
 // ============================================================
+
+/// Build a raw `mmap` flags word (MAP_PRIVATE | MAP_ANONYMOUS [| MAP_FIXED]).
+inline fn mmapFlags(comptime fixed: bool) usize {
+    const flags: linux.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = fixed };
+    return @as(u32, @bitCast(flags));
+}
 
 inline fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, offset: usize) usize {
     return linux.syscall6(.mmap, addr, len, prot, flags, fd, offset);
@@ -190,20 +196,20 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
     _ = elf_size;
     // validateElf(elf_contents, elf_size);
 
-    var eh: *elf.Elf64_Ehdr = @ptrCast(@alignCast(elf_contents));
-    var e_phoff = eh.e_phoff;
-    var e_phnum = eh.e_phnum;
+    const eh: *elf.Elf64_Ehdr = @ptrCast(@alignCast(elf_contents));
+    const e_phoff = eh.e_phoff;
+    const e_phnum = eh.e_phnum;
 
     var phdrs: [*c]elf.Elf64_Phdr = @ptrCast(@alignCast(elf_contents + @as(usize, @intCast(e_phoff))));
 
-    var mask: usize = pagesize - 1;
+    const mask: usize = pagesize - 1;
 
     var min_vaddr: usize = @bitCast(@as(i64, -1));
     var max_vaddr: u64 = 0;
 
     // Find min/max vaddr across LOAD segments
     for (0..e_phnum) |i| {
-        var ph = &phdrs[i];
+        const ph = &phdrs[i];
         if (ph.p_type != elf.PT_LOAD)
             continue;
         if (ph.p_vaddr < min_vaddr)
@@ -212,32 +218,32 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
             max_vaddr = ph.p_vaddr + ph.p_memsz;
     }
 
-    var aligned_min = min_vaddr & ~@as(u64, mask);
-    var total_size = (max_vaddr - aligned_min + mask) & ~@as(u64, mask);
+    const aligned_min = min_vaddr & ~@as(u64, mask);
+    const total_size = (max_vaddr - aligned_min + mask) & ~@as(u64, mask);
 
     // Reserve address space via raw syscall
-    var reserved_int = sys_mmap(0, total_size, 0, linux.MAP.PRIVATE | linux.MAP.ANONYMOUS, @bitCast(@as(isize, -1)), 0);
+    const reserved_int = sys_mmap(0, total_size, 0, mmapFlags(false), @bitCast(@as(isize, -1)), 0);
     if (reserved_int == MAP_FAILED_USIZE) {
         std.log.info("[x]mmap reserve", .{});
         sys_exit(3);
     }
 
-    var load_base = reserved_int - @as(usize, @intCast(aligned_min));
+    const load_base = reserved_int - @as(usize, @intCast(aligned_min));
 
     std.log.info("[+]load_base: 0x{X} total_size: {}", .{ load_base, total_size });
 
     // Map each LOAD segment
     for (0..e_phnum) |i| {
-        var ph = &phdrs[i];
+        const ph = &phdrs[i];
         if (ph.p_type != elf.PT_LOAD)
             continue;
 
-        var seg_page_vaddr: usize = @intCast(ph.p_vaddr & ~@as(u64, mask));
-        var seg_page_offset: usize = @intCast(ph.p_vaddr - seg_page_vaddr);
-        var map_size: usize = @intCast((seg_page_offset + ph.p_memsz + mask) & ~@as(u64, mask));
+        const seg_page_vaddr: usize = @intCast(ph.p_vaddr & ~@as(u64, mask));
+        const seg_page_offset: usize = @intCast(ph.p_vaddr - seg_page_vaddr);
+        const map_size: usize = @intCast((seg_page_offset + ph.p_memsz + mask) & ~@as(u64, mask));
 
-        var target_addr: usize = load_base + seg_page_vaddr;
-        var seg_int = sys_mmap(target_addr, map_size, linux.PROT.READ | linux.PROT.WRITE, linux.MAP.PRIVATE | linux.MAP.ANONYMOUS | linux.MAP.FIXED, @bitCast(@as(isize, -1)), 0);
+        const target_addr: usize = load_base + seg_page_vaddr;
+        const seg_int = sys_mmap(target_addr, map_size, linux.PROT.READ | linux.PROT.WRITE, mmapFlags(true), @bitCast(@as(isize, -1)), 0);
         if (seg_int == MAP_FAILED_USIZE) {
             std.log.info("[x]mmap failed", .{});
             sys_exit(4);
@@ -247,7 +253,7 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
         if (ph.p_filesz > 0) {
             var seg: [*c]u8 = @ptrFromInt(seg_int);
             var src: [*c]u8 = elf_contents + @as(usize, @intCast(ph.p_offset));
-            var filesz: usize = @intCast(ph.p_filesz);
+            const filesz: usize = @intCast(ph.p_filesz);
             std.mem.copyForwards(u8, seg[seg_page_offset .. seg_page_offset + filesz], src[0..filesz]);
         }
 
@@ -290,11 +296,11 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
     }
 
     std.log.info("[+]reloc rela:{*} sz:{}", .{ rela, rela_sz });
-    var rela_cnt = rela_sz / @sizeOf(elf.Elf64_Rela);
+    const rela_cnt = rela_sz / @sizeOf(elf.Elf64_Rela);
     for (0..rela_cnt) |i| {
-        var r = &rela[i];
+        const r = &rela[i];
         if (ELF64_R_TYPE(r.r_info) == elf.R_X86_64_RELATIVE) {
-            var ptr: *align(1) u64 = @ptrFromInt(load_base + @as(usize, @intCast(r.r_offset)));
+            const ptr: *align(1) u64 = @ptrFromInt(load_base + @as(usize, @intCast(r.r_offset)));
             ptr.* = @intCast(load_base + @as(usize, @bitCast(r.r_addend)));
         } else {
             std.log.info("[x]unsupported relocation: {}", .{ELF64_R_TYPE(r.r_info)});
@@ -305,7 +311,7 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
     // Calculate AT_PHDR
     var phdr_addr: usize = 0;
     for (0..e_phnum) |i| {
-        var ph = &phdrs[i];
+        const ph = &phdrs[i];
         if (ph.p_type == elf.PT_LOAD and
             e_phoff >= ph.p_offset and
             e_phoff < ph.p_offset + ph.p_filesz)
@@ -319,10 +325,10 @@ inline fn load_and_run(elf_contents: [*c]u8, elf_size: usize, argc: usize, argv:
         sys_exit(7);
     }
 
-    var entry_point = load_base + @as(usize, @intCast(eh.e_entry));
+    const entry_point = load_base + @as(usize, @intCast(eh.e_entry));
     std.log.info("[+]entry point: 0x{X}", .{entry_point});
 
-    var stack_top = buildStack(argc, argv, envp, phdr_addr, e_phnum, entry_point);
+    const stack_top = buildStack(argc, argv, envp, phdr_addr, e_phnum, entry_point);
 
     // Transfer control to entry point via inline assembly
     asm volatile (
@@ -404,9 +410,9 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
 
     var p = data;
     // 1. 读取rlen和packlen
-    var ptr: [*c]align(1) u32 = @ptrCast(p);
-    var rlen = ptr[0];
-    var packlen = ptr[1];
+    const ptr: [*c]align(1) u32 = @ptrCast(p);
+    const rlen = ptr[0];
+    const packlen = ptr[1];
     p += 8;
 
     if (rlen < packlen) {
@@ -415,7 +421,7 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
     }
 
     // 2. 读取key
-    var keyBytes = p[0..128];
+    const keyBytes = p[0..128];
     p += 128;
 
     std.log.info("[+]rlen:{} packlen:{}", .{ rlen, packlen });
@@ -426,7 +432,7 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
         packdata[j] ^= keyBytes[j % keyBytes.len];
     }
     // 5. 解压数据
-    var unpacked_addr = sys_mmap(0, rlen, linux.PROT.READ | linux.PROT.WRITE, linux.MAP.PRIVATE | linux.MAP.ANONYMOUS, @bitCast(@as(isize, -1)), 0);
+    const unpacked_addr = sys_mmap(0, rlen, linux.PROT.READ | linux.PROT.WRITE, mmapFlags(false), @bitCast(@as(isize, -1)), 0);
     if (unpacked_addr == MAP_FAILED_USIZE) {
         std.log.info("[x]mmap unpacked", .{});
         sys_exit(2);
@@ -434,32 +440,7 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
     std.log.info("[+]decompress src:0x{X} dst:0x{X}", .{ @intFromPtr(packdata.ptr), unpacked_addr });
     _ = depack.aP_depack(packdata.ptr, @ptrFromInt(unpacked_addr));
     // 6. 调用load_and_run
-    var unpacked: [*c]u8 = @ptrFromInt(unpacked_addr);
+    const unpacked: [*c]u8 = @ptrFromInt(unpacked_addr);
     load_and_run(unpacked, rlen, argc, argv, envp);
 }
 pub export fn goEnd() void {}
-
-pub fn readFile(filename: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var f = try std.fs.cwd().openFile(filename, .{});
-    defer f.close();
-    var size = try f.getEndPos();
-    var data = try allocator.alloc(u8, @truncate(size));
-    _ = try f.readAll(data);
-    return data;
-}
-pub fn main() void {
-    var allocator = std.heap.page_allocator;
-    var data = readFile(
-        "busybox.sc",
-        allocator,
-    ) catch {
-        std.log.err("Failed to read file", .{});
-        return;
-    };
-    data = data[5..];
-
-    // Build envp from std.os.environ
-    var envp: [*c][*c]u8 = @ptrCast(std.os.environ.ptr);
-    var argv: [*c][*c]const u8 = @ptrCast(&std.os.argv[1]);
-    go("output", std.os.argv.len - 1, argv, envp, data.ptr);
-}

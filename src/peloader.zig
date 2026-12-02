@@ -4,31 +4,9 @@ const windows = std.os.windows;
 const st = @import("struct.zig");
 const depack = @import("depack.zig");
 const string = []const u8;
-pub const std_options = struct {
-    pub const log_level = if (builtin.output_mode == .Exe) .info else .err;
+pub const std_options: std.Options = .{
+    .log_level = if (builtin.output_mode == .Exe) .info else .err,
 };
-
-pub fn readFile(filename: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var f = try std.fs.cwd().openFile(filename, .{});
-    defer f.close();
-    var size = try f.getEndPos();
-    var data = try allocator.alloc(u8, @truncate(size));
-    _ = try f.readAll(data);
-    return data;
-}
-pub fn main() void {
-    var allocator = std.heap.page_allocator;
-    var data = readFile(
-        "instance" ++ if (@sizeOf(usize) == 4) "32" else "64",
-        allocator,
-    ) catch {
-        std.log.err("Failed to read file", .{});
-        return;
-    };
-    defer allocator.free(data);
-    // data skip asm call $+instlen
-    go(@ptrCast(data[5..]));
-}
 
 pub export fn go(data: [*c]u8) void {
     var apis = apiAddr{};
@@ -40,14 +18,14 @@ pub export fn go(data: [*c]u8) void {
 
     // 4 for rlen,4 for packlen,128 for keyBytes,1 for wipe header,
     const infolen = 4 + 4 + 128 + 1;
-    var ptr: [*c]align(1) u32 = @ptrCast(data);
-    var rlen = ptr[0];
-    var packlen = ptr[1];
+    const ptr: [*c]align(1) u32 = @ptrCast(data);
+    const rlen = ptr[0];
+    const packlen = ptr[1];
     if (rlen <= packlen) {
         apis.ExitProcess.?(-1);
     }
-    var keyBytes = @as([*c]u8, @ptrCast(&data[8]))[0..128];
-    var wipeHeader = data[infolen - 1];
+    const keyBytes = @as([*c]u8, @ptrCast(&data[8]))[0..128];
+    const wipeHeader = data[infolen - 1];
     std.log.info("[+]parse info", .{});
     std.log.info("[+] keyBytes: {s}", .{std.fmt.fmtSliceHexLower(keyBytes)});
     std.log.info("[+] reallen:{} packlen:{} wipeheader:{}", .{ rlen, packlen, wipeHeader });
@@ -82,27 +60,21 @@ pub export fn go(data: [*c]u8) void {
 
 pub export fn goEnd() void {}
 inline fn x(comptime str: string) []u8 {
-    // 通过分块@memcpy，强制生成运行时的赋值指令(不需要rdata)
+    // Volatile stores keep LLVM from folding the string into .rdata.
     var buf: [str.len]u8 = undefined;
+    const vp: [*]volatile u8 = @ptrCast(&buf);
     comptime var i = 0;
-    const block = switch (builtin.cpu.arch) {
-        .x86, .x86_64 => @sizeOf(usize) - 1,
-        .arm, .aarch64 => @sizeOf(usize) - 1,
-        .riscv64 => 4,
-        else => @compileError("untested arch"),
-    };
-    inline while (i + block < str.len) : (i += block) {
-        @memcpy(buf[i .. i + block], str[i .. i + block]);
+    inline while (i < str.len) : (i += 1) {
+        vp[i] = str[i];
     }
-    @memcpy(buf[i..], str[i..]);
     return &buf;
 }
 inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
     std.log.info("[+]runPE", .{});
-    var dos: *st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(inst.ptr));
-    var nt: *st.IMAGE_NT_HEADERS = rva2va(*st.IMAGE_NT_HEADERS, @ptrCast(inst.ptr), @as(u32, @bitCast(dos.e_lfanew)));
-    var hasreloc = (nt.FileHeader.Characteristics & st.IMAGE_FILE_RELOCS_STRIPPED) == 0;
-    var isdll = (nt.FileHeader.Characteristics & st.IMAGE_FILE_DLL) != 0;
+    const dos: *st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(inst.ptr));
+    const nt: *st.IMAGE_NT_HEADERS = rva2va(*st.IMAGE_NT_HEADERS, @ptrCast(inst.ptr), @as(u32, @bitCast(dos.e_lfanew)));
+    const hasreloc = (nt.FileHeader.Characteristics & st.IMAGE_FILE_RELOCS_STRIPPED) == 0;
+    const isdll = (nt.FileHeader.Characteristics & st.IMAGE_FILE_DLL) != 0;
     var tmp = apis.VirtualAlloc.?(
         if (hasreloc) 0 else nt.OptionalHeader.ImageBase,
         nt.OptionalHeader.SizeOfImage + 4096,
@@ -118,9 +90,9 @@ inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
     std.log.info("[+]alloc at 0x{X}", .{@intFromPtr(cs.ptr)});
     var tlsldr = @as(*st.LDR_DATA_TABLE_ENTRY, @alignCast(@ptrCast(&tmp[nt.OptionalHeader.SizeOfImage])));
     std.log.info("[+]copy header", .{});
-    var headerLen = nt.OptionalHeader.SizeOfHeaders;
+    const headerLen = nt.OptionalHeader.SizeOfHeaders;
     std.mem.copyForwards(u8, cs[0..headerLen], inst[0..headerLen]);
-    var sh: [*]st.IMAGE_SECTION_HEADER = @ptrCast(
+    const sh: [*]st.IMAGE_SECTION_HEADER = @ptrCast(
         @alignCast(
             inst.ptr + @as(u32, @bitCast(dos.e_lfanew)) + @offsetOf(
                 st.IMAGE_NT_HEADERS,
@@ -131,9 +103,9 @@ inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
     std.log.info("[+]copy section", .{});
     for (0..nt.FileHeader.NumberOfSections) |i| {
         std.log.info("[+] {s}", .{sh[i].Name});
-        var len = sh[i].SizeOfRawData;
-        var p1 = sh[i].VirtualAddress;
-        var p2 = sh[i].PointerToRawData;
+        const len = sh[i].SizeOfRawData;
+        const p1 = sh[i].VirtualAddress;
+        const p2 = sh[i].PointerToRawData;
         std.mem.copyForwards(u8, cs[p1 .. p1 + len], inst[p2 .. p2 + len]);
     }
 
@@ -148,8 +120,8 @@ inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
             while (@intFromPtr(list) != @intFromPtr(ibr) + ibr.*.SizeOfBlock) {
                 if (list.*.typ == st.IMAGE_REL_TYPE) {
                     // *(ULONG_PTR*)((PBYTE)cs + ibr->VirtualAddress + list->offset) += (ULONG_PTR)ofs;
-                    var ptr: *align(1) usize = @alignCast(@ptrCast(cs.ptr + ibr.*.VirtualAddress + list.*.offset));
-                    var newptr = ptr.* + @as(usize, @intFromPtr(cs.ptr)) - nt.OptionalHeader.ImageBase;
+                    const ptr: *align(1) usize = @alignCast(@ptrCast(cs.ptr + ibr.*.VirtualAddress + list.*.offset));
+                    const newptr = ptr.* + @as(usize, @intFromPtr(cs.ptr)) - nt.OptionalHeader.ImageBase;
                     ptr.* = newptr;
                 }
                 list += 1;
@@ -169,10 +141,10 @@ inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
         while (imp.*.Name != 0) : ({
             imp += 1;
         }) {
-            var name = rva2va([*c]u8, cs.ptr, imp.*.Name);
+            const name = rva2va([*c]u8, cs.ptr, imp.*.Name);
             std.log.info("[+] dll:{s}", .{name});
 
-            var dll = apis.GetModuleHandleA.?(name) orelse apis.LoadLibraryA.?(name);
+            const dll = apis.GetModuleHandleA.?(name) orelse apis.LoadLibraryA.?(name);
             zero(name);
             var oft = rva2va([*c]st.IMAGE_THUNK_DATA, cs.ptr, imp.*.OriginalFirstThunk);
             var ft = rva2va([*c]st.IMAGE_THUNK_DATA, cs.ptr, imp.*.FirstThunk);
@@ -185,7 +157,7 @@ inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
                     ft.*.Function = apis.GetProcAddress.?(dll, @ptrFromInt(oft.*.IMAGE_ORDINAL()));
                 } else {
                     var ibn = rva2va(*st.IMAGE_IMPORT_BY_NAME, cs.ptr, oft.*.AddressOfData);
-                    var apiname: [*c]u8 = @ptrCast(&ibn.Name[0]);
+                    const apiname: [*c]u8 = @ptrCast(&ibn.Name[0]);
                     std.log.info("[+]  name:{s}", .{apiname});
                     ft.*.Function = apis.GetProcAddress.?(dll, apiname);
                     zero(apiname);
@@ -197,11 +169,11 @@ inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
     // restore mem protect
     std.log.info("[+]restore mem protect", .{});
     for (0..nt.FileHeader.NumberOfSections) |i| {
-        var len = sh[i].SizeOfRawData;
-        var p1 = sh[i].VirtualAddress;
-        var ncs = cs[p1 .. p1 + len];
+        const len = sh[i].SizeOfRawData;
+        const p1 = sh[i].VirtualAddress;
+        const ncs = cs[p1 .. p1 + len];
         // if IMAGE_SCN_MEM_EXECUTE change Protect PAGE_EXECUTEXXXX
-        var Characteristics = sh[i].Characteristics;
+        const Characteristics = sh[i].Characteristics;
         if (Characteristics & st.IMAGE_SCN_MEM_EXECUTE != 0) {
             var protect: windows.DWORD = windows.PAGE_EXECUTE_READ;
             if (Characteristics & st.IMAGE_SCN_MEM_WRITE != 0) {
@@ -218,14 +190,16 @@ inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
         }
     }
     std.log.info("[+]tls", .{});
-    if (findLdrpHandleTlsData(apis)) |LdrpHandleTlsData| {
+    const maybe_tls_ldr = findLdrpHandleTlsData(apis);
+    if (maybe_tls_ldr != not_found) {
+        const LdrpHandleTlsData = maybe_tls_ldr;
         tlsldr.DllBase = cs.ptr;
         if (@sizeOf(usize) == 8) {
             std.log.info("[+] call LdrpHandleTlsData: 0x{X}", .{LdrpHandleTlsData});
             @as(st.FnStdCallLdrpHandleTlsData, @ptrFromInt(LdrpHandleTlsData))(tlsldr);
         } else {
-            var peb = std.os.windows.peb();
-            var version = @as(u16, @truncate(peb.OSMajorVersion)) << 8 | @as(u16, @truncate(peb.OSMinorVersion));
+            const peb = std.os.windows.peb();
+            const version = @as(u16, @truncate(peb.OSMajorVersion)) << 8 | @as(u16, @truncate(peb.OSMinorVersion));
             // version >= win8.1 callconv is thiscall
             // IsWindows8Point1OrGreater
             if (version >= st.WIN32_WIN_NT_WINBLUE) {
@@ -241,7 +215,7 @@ inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
     }
     rva = nt.OptionalHeader.DataDirectory[st.IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
     if (rva != 0) {
-        var tls = rva2va(*st.IMAGE_TLS_DIRECTORY, cs.ptr, rva);
+        const tls = rva2va(*st.IMAGE_TLS_DIRECTORY, cs.ptr, rva);
         var callback: [*c]st.PIMAGE_TLS_CALLBACK = tls.AddressOfCallBacks;
         while (callback.*) |cb| {
             std.log.info("[+] call tls callback: 0x{X}", .{@intFromPtr(cb)});
@@ -260,15 +234,15 @@ inline fn runPE(apis: *apiAddr, inst: []u8, wipeHeader: bool) i32 {
     } else {
         std.log.info("[+]skip wiping pe header", .{});
     }
-    var oep = rva2va(usize, cs.ptr, nt.OptionalHeader.AddressOfEntryPoint);
+    const oep = rva2va(usize, cs.ptr, nt.OptionalHeader.AddressOfEntryPoint);
     _ = apis.VirtualFree.?(inst.ptr, 0, windows.MEM_RELEASE);
     std.log.info("[+]call entrypoint 0x{X},isdll:{}", .{ oep, isdll });
     if (isdll) {
-        var dllmain_: *const fn (windows.PVOID, u32, u32) callconv(windows.WINAPI) windows.BOOL = @ptrFromInt(oep);
+        const dllmain_: *const fn (windows.PVOID, u32, u32) callconv(windows.WINAPI) windows.BOOL = @ptrFromInt(oep);
         _ = dllmain_(cs.ptr, 1, 0);
         return 0;
     } else {
-        var main_: *const fn () i32 = @ptrFromInt(oep);
+        const main_: *const fn () i32 = @ptrFromInt(oep);
         return main_();
     }
 }
@@ -280,30 +254,34 @@ inline fn eql(comptime T: type, a: []const T, b: []const T) bool {
     }
     return true;
 }
-inline fn indexOfPosLinear(comptime T: type, haystack: []const T, start_index: usize, needle: []const T) ?usize {
+const not_found = std.math.maxInt(usize);
+
+inline fn indexOfPosLinear(comptime T: type, haystack: []const T, start_index: usize, needle: []const T) usize {
     var i: usize = start_index;
     const end = haystack.len - needle.len;
     while (i <= end) : (i += 1) {
         if (eql(T, haystack[i .. i + needle.len], needle)) return i;
     }
-    return null;
+    return not_found;
 }
 
-inline fn findLdrpHandleTlsData(apis: *apiAddr) ?usize {
+inline fn findLdrpHandleTlsData(apis: *apiAddr) usize {
     var dllname = "ntdll.dll".*;
-    var ntdll = apis.GetModuleHandleA.?(&dllname);
+    const ntdll = apis.GetModuleHandleA.?(&dllname);
     const dos: *st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(ntdll));
     const nt: *st.IMAGE_NT_HEADERS = @ptrFromInt(@intFromPtr(ntdll) + @as(usize, @as(u32, @bitCast(dos.e_lfanew))));
     const memory = @as([*c]u8, @ptrCast(ntdll))[nt.OptionalHeader.BaseOfCode..nt.OptionalHeader.SizeOfImage];
     // 先找到LdrpHandleTlsData字符串
-    var fnname = x("LdrpHandleTlsData");
-    const strpos = indexOfPosLinear(u8, memory, 0, fnname) orelse return null;
+    const fnname = x("LdrpHandleTlsData");
+    const strpos = indexOfPosLinear(u8, memory, 0, fnname);
+    if (strpos == not_found) return not_found;
     const strptr = @intFromPtr(memory.ptr) + strpos;
     std.log.info("[+] strptr: 0x{x}", .{strptr});
 
     if (@sizeOf(usize) == 4) {
         // 32位定位流程
-        const strRefPos = indexOfPosLinear(u8, memory, 0, std.mem.asBytes(&strptr)) orelse return null;
+        const strRefPos = indexOfPosLinear(u8, memory, 0, std.mem.asBytes(&strptr));
+        if (strRefPos == not_found) return not_found;
         // 字符串被引用于异常处理函数中，定位其引用的指令
         // .text:7DEF201C                         loc_7DEF201C:                           ; DATA XREF: .text:stru_7DE9C120↑o
         // .text:7DEF201C                         ;   __except filter // owned by 7DEE2F75
@@ -318,7 +296,7 @@ inline fn findLdrpHandleTlsData(apis: *apiAddr) ?usize {
 
         // 在定位ms_exc.exc_ptr的偏移量0xEC,以及下一条mov指令0x8B
         const exceptfnkey = x("\xEC\x8B");
-        const instPos = std.mem.lastIndexOfLinear(u8, memory[0..strRefPos], exceptfnkey) orelse return null;
+        const instPos = std.mem.lastIndexOfLinear(u8, memory[0..strRefPos], exceptfnkey) orelse return not_found;
 
         const exceptfnptr = @intFromPtr(memory.ptr) + instPos - 2;
         std.log.info("[+] exceptfnptr: 0x{x}", .{exceptfnptr});
@@ -353,7 +331,8 @@ inline fn findLdrpHandleTlsData(apis: *apiAddr) ?usize {
             .filterFunc = exceptfnptr,
         };
 
-        var eh4pos = indexOfPosLinear(u8, memory, 0, std.mem.asBytes(&eh4key)) orelse return null;
+        var eh4pos = indexOfPosLinear(u8, memory, 0, std.mem.asBytes(&eh4key));
+        if (eh4pos == not_found) return not_found;
         eh4pos -= 12;
         const eh4ptr = @intFromPtr(memory.ptr) + eh4pos;
         std.log.info("[+] eh4ptr: 0x{x}", .{eh4ptr});
@@ -364,7 +343,8 @@ inline fn findLdrpHandleTlsData(apis: *apiAddr) ?usize {
         // .text:7DEAFFDE 6A 58                                   push    58h
         // .text:7DEAFFE0 68 20 C1 E9 7D                          push    offset stru_7DE9C120 <-----------
 
-        var fnpos = indexOfPosLinear(u8, memory, 0, std.mem.asBytes(&eh4ptr)) orelse return null;
+        var fnpos = indexOfPosLinear(u8, memory, 0, std.mem.asBytes(&eh4ptr));
+        if (fnpos == not_found) return not_found;
         fnpos -= 3;
 
         return @intFromPtr(memory.ptr) + fnpos;
@@ -388,7 +368,8 @@ inline fn findLdrpHandleTlsData(apis: *apiAddr) ?usize {
         var pos: usize = 0;
         var value: i32 = undefined;
         while (true) {
-            pos = indexOfPosLinear(u8, memory, pos, exceptfnkey1) orelse return null;
+            pos = indexOfPosLinear(u8, memory, pos, exceptfnkey1);
+            if (pos == not_found) return not_found;
             value = @truncate(@as(isize, @bitCast(strptr -% (@intFromPtr(memory.ptr) + pos + 7))));
             if (@as(*align(1) i32, @alignCast(@ptrCast(&memory[pos + 3]))).* == value) {
                 std.log.info("[+] strRefaddr: 0x{x}", .{@intFromPtr(memory.ptr) + pos});
@@ -398,7 +379,7 @@ inline fn findLdrpHandleTlsData(apis: *apiAddr) ?usize {
         }
         // 再定位push rbp
         const exceptfnkey2 = x("\x40\x55");
-        pos = std.mem.lastIndexOfLinear(u8, memory[0..pos], exceptfnkey2) orelse return null;
+        pos = std.mem.lastIndexOfLinear(u8, memory[0..pos], exceptfnkey2) orelse return not_found;
         const exceptfnRVA: u32 = @truncate(@intFromPtr(memory.ptr) + pos - nt.OptionalHeader.ImageBase);
         std.log.info("[+] exceptfnRVA: 0x{x}", .{exceptfnRVA});
 
@@ -427,7 +408,8 @@ inline fn findLdrpHandleTlsData(apis: *apiAddr) ?usize {
         pos = 0;
         while (true) {
             // 这里可能有多处引用exceptfnVA，要确认是C_SCOPE_TABLE结构
-            pos = indexOfPosLinear(u8, memory, pos, std.mem.asBytes(&exceptfnRVA)) orelse return null;
+            pos = indexOfPosLinear(u8, memory, pos, std.mem.asBytes(&exceptfnRVA));
+            if (pos == not_found) return not_found;
             if (@as(*u32, @alignCast(@ptrCast(&memory[pos - 12]))).* == 1) {
                 // -12的位置是C_SCOPE_TABLE结构的个数，目前观测到是1
                 cScopeTablePtr = @intFromPtr(memory.ptr) + pos - 8;
@@ -461,7 +443,8 @@ inline fn findLdrpHandleTlsData(apis: *apiAddr) ?usize {
         // .pdata:00000001801D3930 70 B5 00 00 B5 BB 00 00                 RUNTIME_FUNCTION <rva LdrpHandleTlsData, rva algn_18000BBB5, \
         // .pdata:00000001801D3930 84 1C 1A 00                                               rva stru_1801A1C84>
 
-        pos = indexOfPosLinear(u8, memory, 0, std.mem.asBytes(&hdrRVA)) orelse return null;
+        pos = indexOfPosLinear(u8, memory, 0, std.mem.asBytes(&hdrRVA));
+        if (pos == not_found) return not_found;
         const LdrpHandleTlsDataRVA = @as(*u32, @alignCast(@ptrCast(&memory[pos - 8]))).*;
         return LdrpHandleTlsDataRVA + nt.OptionalHeader.ImageBase;
     }
@@ -511,7 +494,7 @@ const apiAddr = struct {
 };
 
 pub fn rva2va(comptime T: type, base: *const anyopaque, rva: usize) T {
-    var ptr = @intFromPtr(base) + rva;
+    const ptr = @intFromPtr(base) + rva;
     return switch (@typeInfo(T)) {
         .Pointer => {
             return @as(T, @ptrFromInt(ptr));
@@ -554,26 +537,26 @@ inline fn zero(buf: [*c]u8) void {
 }
 
 fn findApi(r: *apiAddr, inst: windows.PVOID) void {
-    var dos: *st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(inst));
-    var nt = rva2va(*st.IMAGE_NT_HEADERS, inst, @as(u32, @bitCast(dos.e_lfanew)));
-    var rva = nt.OptionalHeader.DataDirectory[st.IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    const dos: *st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(inst));
+    const nt = rva2va(*st.IMAGE_NT_HEADERS, inst, @as(u32, @bitCast(dos.e_lfanew)));
+    const rva = nt.OptionalHeader.DataDirectory[st.IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
     if (rva == 0) {
         return;
     }
-    var exp = rva2va(*st.IMAGE_EXPORT_DIRECTORY, inst, rva);
-    var cnt = exp.NumberOfNames;
+    const exp = rva2va(*st.IMAGE_EXPORT_DIRECTORY, inst, rva);
+    const cnt = exp.NumberOfNames;
     if (cnt == 0) {
         return;
     }
-    var adr = rva2va([*c]u32, inst, exp.AddressOfFunctions);
-    var sym = rva2va([*c]u32, inst, exp.AddressOfNames);
-    var ord = rva2va([*c]u16, inst, exp.AddressOfNameOrdinals);
-    var dll = sliceTo(rva2va([*c]u8, inst, exp.Name));
+    const adr = rva2va([*c]u32, inst, exp.AddressOfFunctions);
+    const sym = rva2va([*c]u32, inst, exp.AddressOfNames);
+    const ord = rva2va([*c]u16, inst, exp.AddressOfNameOrdinals);
+    const dll = sliceTo(rva2va([*c]u8, inst, exp.Name));
     std.log.info("[+]{s}", .{dll});
     for (0..cnt) |i| {
-        var sym_ = rva2va([*c]u8, inst, sym[i]);
-        var adr_ = rva2va(usize, inst, adr[ord[i]]);
-        var hash = hashApi(sliceTo(sym_));
+        const sym_ = rva2va([*c]u8, inst, sym[i]);
+        const adr_ = rva2va(usize, inst, adr[ord[i]]);
+        const hash = hashApi(sliceTo(sym_));
         inline for (@typeInfo(apiAddr).Struct.fields) |field| {
             if (hash == comptime hashApi(field.name)) {
                 @field(r, field.name) = @ptrFromInt(adr_);
@@ -584,8 +567,8 @@ fn findApi(r: *apiAddr, inst: windows.PVOID) void {
 }
 
 fn getApi(apis: *apiAddr) bool {
-    var peb = std.os.windows.peb();
-    var ldr = peb.Ldr;
+    const peb = std.os.windows.peb();
+    const ldr = peb.Ldr;
     var dte: *st.LDR_DATA_TABLE_ENTRY = @ptrCast(ldr.InLoadOrderModuleList.Flink);
     while (dte.DllBase != null) : ({
         dte = @ptrCast(dte.InLoadOrderLinks.Flink);
