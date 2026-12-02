@@ -1,0 +1,154 @@
+//! Locate `ntdll!LdrpHandleTlsData` in memory.
+//!
+//! Windows expects the image loader to have called LdrpHandleTlsData before
+//! running TLS callbacks. The function is not exported, so the loaders scan
+//! ntdll's code for the "LdrpHandleTlsData" string reference and the
+//! surrounding SEH/unwind metadata. See docs/ldrp-scan.md for the annotated
+//! disassembly this relies on.
+//!
+//! All helpers stay `inline`: the code is linked into the carved shellcode.
+
+const std = @import("std");
+const windows = std.os.windows;
+const st = @import("struct.zig");
+const obf = @import("obf.zig");
+
+pub const GetModuleHandleA = *const fn (lpModuleName: ?windows.LPCSTR) callconv(windows.WINAPI) ?windows.PVOID;
+
+pub const not_found = std.math.maxInt(usize);
+
+// `std.mem.indexOfPos` outlines `std.mem.eql` and LLVM places that copy after
+// `goEnd`, so keep the search self-contained.
+inline fn eqlBytes(a: []const u8, b: []const u8) bool {
+    for (a, b) |ca, cb| {
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+inline fn indexOfBytes(haystack: []const u8, start: usize, needle: []const u8) usize {
+    if (needle.len > haystack.len) return not_found;
+    var i = start;
+    const end = haystack.len - needle.len;
+    while (i <= end) : (i += 1) {
+        if (eqlBytes(haystack[i..][0..needle.len], needle)) return i;
+    }
+    return not_found;
+}
+
+// x86: `mov eax,[ebp+ms_exc.exc_ptr]` starts two bytes before the EC 8B key.
+const x86_filter_fn_prefix = 2;
+// x86: the EH4 record fields start 12 bytes before the filter pointer.
+const x86_eh4_record_prefix = 12;
+// x86: the `push offset ...` prologue sits three bytes before the pointer.
+const x86_push_offset_prefix = 3;
+// x64: C_SCOPE_TABLE.Count is 12 bytes before the first entry.
+const x64_scope_count_offset = 12;
+// x64: the table starts 8 bytes before the filter reference.
+const x64_scope_table_prefix = 8;
+// x64: RUNTIME_FUNCTION.BeginAddress is 8 bytes before UnwindData.
+const x64_runtime_begin_offset = 8;
+// x64: start scanning for UNWIND_INFO at least this far before the table.
+const x64_unwind_scan_prefix = 16;
+// x64: the u16 at this offset distinguishes one vs two unwind codes.
+const x64_unwind_code_count_offset = 10;
+// x64: UNW_FLAG_EHANDLER in UNWIND_INFO.Flags.
+const unw_flag_ehandler = 1;
+
+pub inline fn find(getModuleHandleA: GetModuleHandleA) usize {
+    const ntdll = getModuleHandleA(obf.z("ntdll.dll")) orelse return not_found;
+    const dos: *const st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(ntdll));
+    const nt: *const st.IMAGE_NT_HEADERS = @ptrFromInt(@intFromPtr(ntdll) + @as(usize, @as(u32, @bitCast(dos.e_lfanew))));
+
+    const base: [*]const u8 = @ptrCast(ntdll);
+    const memory = base[nt.OptionalHeader.BaseOfCode..nt.OptionalHeader.SizeOfImage];
+
+    const strpos = indexOfBytes(memory, 0, obf.str("LdrpHandleTlsData"));
+    if (strpos == not_found) return not_found;
+    const strptr = @intFromPtr(memory.ptr) + strpos;
+
+    return if (@sizeOf(usize) == 4)
+        findX86(memory, strptr)
+    else
+        findX64(memory, nt, strptr);
+}
+
+inline fn findX86(memory: []const u8, strptr: usize) usize {
+    const str_ref = indexOfBytes(memory, 0, std.mem.asBytes(&strptr));
+    if (str_ref == not_found) return not_found;
+
+    const filter_sig = obf.str("\xEC\x8B");
+    const filter_pos = std.mem.lastIndexOfLinear(u8, memory[0..str_ref], filter_sig) orelse return not_found;
+    const filter_fn = @intFromPtr(memory.ptr) + filter_pos - x86_filter_fn_prefix;
+
+    const Eh4Record = extern struct {
+        ehcookie_offset: u32 align(4),
+        enclosing_level: u32 align(4),
+        filter_func: usize align(4),
+    };
+    const record = Eh4Record{
+        .ehcookie_offset = 0,
+        .enclosing_level = 0xFFFFFFFE,
+        .filter_func = filter_fn,
+    };
+
+    const record_pos = indexOfBytes(memory, 0, std.mem.asBytes(&record));
+    if (record_pos == not_found) return not_found;
+    const scope_table = @intFromPtr(memory.ptr) + record_pos - x86_eh4_record_prefix;
+
+    const push_ref = indexOfBytes(memory, 0, std.mem.asBytes(&scope_table));
+    if (push_ref == not_found) return not_found;
+    return @intFromPtr(memory.ptr) + push_ref - x86_push_offset_prefix;
+}
+
+inline fn findX64(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, strptr: usize) usize {
+    // 1. `lea rdx, [rip+disp]` pointing at the string.
+    const lea_sig = obf.str("\x48\x8D");
+    var pos: usize = 0;
+    while (true) {
+        pos = indexOfBytes(memory, pos, lea_sig);
+        if (pos == not_found) return not_found;
+        const displacement = @as(*align(1) const i32, @ptrCast(&memory[pos + 3])).*;
+        const expected: i32 = @truncate(@as(isize, @bitCast(strptr -% (@intFromPtr(memory.ptr) + pos + 7))));
+        if (displacement == expected) break;
+        pos += 7;
+    }
+
+    // 2. Walk back to `push rbp` to get the filter's RVA.
+    const filter_pos = std.mem.lastIndexOfLinear(u8, memory[0..pos], obf.str("\x40\x55")) orelse return not_found;
+    const filter_rva: u32 = @truncate(@intFromPtr(memory.ptr) + filter_pos - nt.OptionalHeader.ImageBase);
+
+    // 3. C_SCOPE_TABLE: count == 1 followed by a reference to the filter.
+    var scope_table: usize = undefined;
+    pos = 0;
+    while (true) {
+        pos = indexOfBytes(memory, pos, std.mem.asBytes(&filter_rva));
+        if (pos == not_found) return not_found;
+        if (@as(*align(1) const u32, @ptrCast(&memory[pos - x64_scope_count_offset])).* == 1) {
+            scope_table = @intFromPtr(memory.ptr) + pos - x64_scope_table_prefix;
+            break;
+        }
+        pos += 4;
+    }
+
+    // 4. Find the UNWIND_INFO that owns the scope table.
+    var hdr: [*]const u32 = @ptrFromInt(scope_table - x64_unwind_scan_prefix);
+    var want_count: u8 = 2;
+    const count_tail: *align(1) const u16 = @ptrFromInt(scope_table - x64_unwind_code_count_offset);
+    if (count_tail.* == 0) want_count = 1;
+    while (true) {
+        const info: st.UNWIND_INFO_HDR = @bitCast(hdr[0]);
+        if (info.Version == 1 and (info.Flags & unw_flag_ehandler) == unw_flag_ehandler and
+            info.CntUnwindCodes == want_count) break;
+        if (@intFromPtr(hdr) <= @intFromPtr(memory.ptr)) return not_found;
+        hdr -= 1;
+        want_count += 2;
+    }
+
+    // 5. RUNTIME_FUNCTION.BeginAddress is the function RVA.
+    const hdr_rva: u32 = @truncate(@intFromPtr(hdr) - nt.OptionalHeader.ImageBase);
+    pos = indexOfBytes(memory, 0, std.mem.asBytes(&hdr_rva));
+    if (pos == not_found) return not_found;
+    const fn_rva = @as(*align(1) const u32, @ptrCast(&memory[pos - x64_runtime_begin_offset])).*;
+    return fn_rva + nt.OptionalHeader.ImageBase;
+}

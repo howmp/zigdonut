@@ -1,162 +1,108 @@
-pub const struct_APDSTATE = extern struct {
-    source: [*c]const u8,
-    destination: [*c]u8,
-    tag: c_uint,
-    bitcount: c_uint,
+//! Apultra decompressor used by the loaders.
+//!
+//! Hand-ported from deps/apultra1.4.8/src/expand.c (zlib license, see
+//! deps/apultra1.4.8/LICENSE.zlib.md). The upstream bounds checks are
+//! omitted: the generator validates the envelope lengths and both loaders
+//! pass the exact output size. Everything stays `inline`/self-contained so
+//! the code can live inside the carved `go..goEnd` shellcode.
+
+const Reader = struct {
+    src: [*]const u8,
+    dst: [*]u8,
+    tag: u8 = 0,
+    bits_left: u8 = 0,
+    last_offset: usize = 0,
+    last_was_match: bool = false,
 };
-pub inline fn aP_depack(arg_source: ?*const anyopaque, arg_destination: ?*anyopaque) void {
-    const source = arg_source;
-    const destination = arg_destination;
-    var ud: struct_APDSTATE = undefined;
-    var offs: c_uint = undefined;
-    var len: c_uint = undefined;
-    var R0: c_uint = undefined;
-    var LWM: c_uint = undefined;
-    var done: c_int = undefined;
-    var i: c_int = undefined;
-    ud.source = @as([*c]const u8, @ptrCast(@alignCast(source)));
-    ud.destination = @as([*c]u8, @ptrCast(@alignCast(destination)));
-    ud.bitcount = 0;
-    R0 = @as(c_uint, @bitCast(-@as(c_int, 1)));
-    LWM = 0;
-    done = 0;
-    (blk: {
-        const ref = &ud.destination;
-        const tmp = ref.*;
-        ref.* += 1;
-        break :blk tmp;
-    }).* = (blk: {
-        const ref = &ud.source;
-        const tmp = ref.*;
-        ref.* += 1;
-        break :blk tmp;
-    }).*;
-    while (!(done != 0)) {
-        if (aP_getbit(&ud) != 0) {
-            if (aP_getbit(&ud) != 0) {
-                if (aP_getbit(&ud) != 0) {
-                    offs = 0;
-                    {
-                        i = 4;
-                        while (i != 0) : (i -= 1) {
-                            offs = (offs << @intCast(1)) +% aP_getbit(&ud);
-                        }
-                    }
-                    if (offs != 0) {
-                        ud.destination.* = (ud.destination - offs).*;
-                        ud.destination += 1;
-                    } else {
-                        (blk: {
-                            const ref = &ud.destination;
-                            const tmp = ref.*;
-                            ref.* += 1;
-                            break :blk tmp;
-                        }).* = 0;
-                    }
-                    LWM = 0;
-                } else {
-                    offs = @as(c_uint, @bitCast(@as(c_uint, (blk: {
-                        const ref = &ud.source;
-                        const tmp = ref.*;
-                        ref.* += 1;
-                        break :blk tmp;
-                    }).*)));
-                    len = @as(c_uint, @bitCast(@as(c_int, 2))) +% (offs & @as(c_uint, @bitCast(@as(c_int, 1))));
-                    offs >>= @intCast(@as(c_int, 1));
-                    if (offs != 0) {
-                        while (len != 0) : (len -%= 1) {
-                            ud.destination.* = (ud.destination - offs).*;
-                            ud.destination += 1;
-                        }
-                    } else {
-                        done = 1;
-                    }
-                    R0 = offs;
-                    LWM = 1;
-                }
-            } else {
-                offs = aP_getgamma(&ud);
-                if ((LWM == @as(c_uint, @bitCast(@as(c_int, 0)))) and (offs == @as(c_uint, @bitCast(@as(c_int, 2))))) {
-                    offs = R0;
-                    len = aP_getgamma(&ud);
-                    while (len != 0) : (len -%= 1) {
-                        ud.destination.* = (ud.destination - offs).*;
-                        ud.destination += 1;
-                    }
-                } else {
-                    if (LWM == @as(c_uint, @bitCast(@as(c_int, 0)))) {
-                        offs -%= @as(c_uint, @bitCast(@as(c_int, 3)));
-                    } else {
-                        offs -%= @as(c_uint, @bitCast(@as(c_int, 2)));
-                    }
-                    offs <<= @intCast(@as(c_int, 8));
-                    offs +%= @as(c_uint, @bitCast(@as(c_uint, (blk: {
-                        const ref = &ud.source;
-                        const tmp = ref.*;
-                        ref.* += 1;
-                        break :blk tmp;
-                    }).*)));
-                    len = aP_getgamma(&ud);
-                    if (offs >= @as(c_uint, @bitCast(@as(c_int, 32000)))) {
-                        len +%= 1;
-                    }
-                    if (offs >= @as(c_uint, @bitCast(@as(c_int, 1280)))) {
-                        len +%= 1;
-                    }
-                    if (offs < @as(c_uint, @bitCast(@as(c_int, 128)))) {
-                        len +%= @as(c_uint, @bitCast(@as(c_int, 2)));
-                    }
-                    while (len != 0) : (len -%= 1) {
-                        ud.destination.* = (ud.destination - offs).*;
-                        ud.destination += 1;
-                    }
-                    R0 = offs;
-                }
-                LWM = 1;
-            }
-        } else {
-            (blk: {
-                const ref = &ud.destination;
-                const tmp = ref.*;
-                ref.* += 1;
-                break :blk tmp;
-            }).* = (blk: {
-                const ref = &ud.source;
-                const tmp = ref.*;
-                ref.* += 1;
-                break :blk tmp;
-            }).*;
-            LWM = 0;
-        }
-    }
+
+inline fn nextByte(r: *Reader) u8 {
+    const b = r.src[0];
+    r.src += 1;
+    return b;
 }
-inline fn aP_getbit(arg_ud: [*c]struct_APDSTATE) c_uint {
-    const ud = arg_ud;
-    var bit: c_uint = undefined;
-    if (!((blk: {
-        const ref = &ud.*.bitcount;
-        const tmp = ref.*;
-        ref.* -%= 1;
-        break :blk tmp;
-    }) != 0)) {
-        ud.*.tag = @as(c_uint, @bitCast(@as(c_uint, (blk: {
-            const ref = &ud.*.source;
-            const tmp = ref.*;
-            ref.* += 1;
-            break :blk tmp;
-        }).*)));
-        ud.*.bitcount = 7;
-    }
-    bit = (ud.*.tag >> @intCast(7)) & @as(c_uint, @bitCast(@as(c_int, 1)));
-    ud.*.tag <<= @intCast(@as(c_int, 1));
-    return bit;
+
+inline fn putByte(r: *Reader, b: u8) void {
+    r.dst[0] = b;
+    r.dst += 1;
 }
-inline fn aP_getgamma(arg_ud: [*c]struct_APDSTATE) c_uint {
-    const ud = arg_ud;
-    var result: c_uint = 1;
+
+inline fn bit(r: *Reader) usize {
+    if (r.bits_left == 0) {
+        r.tag = nextByte(r);
+        r.bits_left = 8;
+    }
+    r.bits_left -= 1;
+    const b: usize = (r.tag >> 7) & 1;
+    r.tag <<= 1;
+    return b;
+}
+
+/// Elias-gamma style length: data bits followed by a continuation bit.
+inline fn gamma(r: *Reader) usize {
+    var v: usize = 1;
     while (true) {
-        result = (result << @intCast(1)) +% aP_getbit(ud);
-        if (!(aP_getbit(ud) != 0)) break;
+        v = (v *% 2) +% bit(r);
+        if (bit(r) == 0) return v;
     }
-    return result;
+}
+
+inline fn copyMatch(r: *Reader, offset: usize, len: usize) void {
+    var n = len;
+    while (n != 0) : (n -= 1) {
+        putByte(r, (r.dst - offset)[0]);
+    }
+}
+
+/// Decompress `src` into `dst`. `dst.len` must be the exact decompressed size.
+pub inline fn depack(src: []const u8, dst: []u8) void {
+    var r = Reader{ .src = src.ptr, .dst = dst.ptr };
+    putByte(&r, nextByte(&r));
+
+    while (true) {
+        if (bit(&r) == 0) {
+            // '0': literal
+            putByte(&r, nextByte(&r));
+            r.last_was_match = false;
+            continue;
+        }
+
+        if (bit(&r) == 0) {
+            // '10': 8+n bits offset, or a repeat of the previous offset
+            const raw = gamma(&r);
+            var offset: usize = undefined;
+            var len: usize = undefined;
+            if (!r.last_was_match and raw == 2) {
+                offset = r.last_offset;
+                len = gamma(&r);
+            } else {
+                offset = raw - (if (r.last_was_match) @as(usize, 2) else @as(usize, 3));
+                offset = (offset *% 256) +% nextByte(&r);
+                len = gamma(&r);
+                if (offset >= 32000) len += 1;
+                if (offset >= 1280) len += 1;
+                if (offset < 128) len += 2;
+                r.last_offset = offset;
+            }
+            copyMatch(&r, offset, len);
+            r.last_was_match = true;
+            continue;
+        }
+
+        if (bit(&r) == 0) {
+            // '110': 7 bits offset + 1 bit length; 0 terminates the stream
+            const cmd = nextByte(&r);
+            if (cmd == 0) return;
+            const offset = @as(usize, cmd) >> 1;
+            copyMatch(&r, offset, @as(usize, cmd & 1) + 2);
+            r.last_offset = offset;
+            r.last_was_match = true;
+            continue;
+        }
+
+        // '111': 4 bit offset, one byte (a zero offset writes a zero byte)
+        var offset: usize = 0;
+        inline for (0..4) |_| offset = (offset << 1) | bit(&r);
+        putByte(&r, if (offset == 0) 0 else (r.dst - offset)[0]);
+        r.last_was_match = false;
+    }
 }

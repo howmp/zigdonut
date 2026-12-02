@@ -1,111 +1,49 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const string = []const u8;
-
 comptime {
     if (builtin.zig_version.major != 0 or builtin.zig_version.minor != 13) {
         @compileError("zigdonut requires Zig 0.13.x (see README.md)");
     }
 }
 
+const ArchSpec = struct {
+    cpu: std.Target.Cpu.Arch,
+    /// Project-wide arch name: "x86" / "x86_64".
+    name: []const u8,
+    /// Artifact name suffix: "32" / "64".
+    bits: []const u8,
+};
+
+const windows_arches = [_]ArchSpec{
+    .{ .cpu = .x86, .name = "x86", .bits = "32" },
+    .{ .cpu = .x86_64, .name = "x86_64", .bits = "64" },
+};
+
 pub fn build(b: *std.Build) void {
-
-    // PE loader debug harness
-
-    {
-        inline for (&.{ .{ "x86", "32" }, .{ "x86_64", "64" } }) |t| {
-            const target = resolveTarget(b, t[0], .windows, .msvc);
-            const exe = b.addExecutable(.{
-                .name = "pedebug" ++ t[1],
-                .root_source_file = b.path("src/debug/pedebug.zig"),
-                .target = target,
-                .optimize = .ReleaseSmall,
-            });
-            exe.root_module.addImport("peloader", b.createModule(.{ .root_source_file = b.path("src/peloader.zig") }));
-            exe.root_module.unwind_tables = false;
-            exe.root_module.single_threaded = true;
-            b.installArtifact(exe);
-        }
+    // Debug harnesses: link the loader source directly.
+    for (windows_arches) |a| {
+        const target = resolveTarget(b, a.cpu, .windows, .msvc);
+        addDebugExe(b, b.fmt("pedebug{s}", .{a.bits}), "src/debug/pedebug.zig", "peloader", "src/peloader.zig", target);
+        addDebugExe(b, b.fmt("dotnetdebug{s}", .{a.bits}), "src/debug/dotnetdebug.zig", "dotnetloader", "src/dotnetloader.zig", target);
     }
-
-    // dotnetloader debug harnesses
-    {
-        inline for (&.{ .{ "x86", "32" }, .{ "x86_64", "64" } }) |t| {
-            const target = resolveTarget(b, t[0], .windows, .msvc);
-            const exe = b.addExecutable(.{
-                .name = "dotnetdebug" ++ t[1],
-                .root_source_file = b.path("src/debug/dotnetdebug.zig"),
-                .target = target,
-                .optimize = .ReleaseSmall,
-            });
-            exe.root_module.addImport("dotnetloader", b.createModule(.{ .root_source_file = b.path("src/dotnetloader.zig") }));
-            exe.root_module.unwind_tables = false;
-            exe.root_module.single_threaded = true;
-            b.installArtifact(exe);
-        }
-    }
-
-    // elfloader for debug (x86_64-linux only)
-
-    {
-        const target = resolveTarget(b, "x86_64", .linux, .musl);
-        const exe = b.addExecutable(.{
-            .name = "elfdebug",
-            .root_source_file = b.path("src/debug/elfdebug.zig"),
-            .target = target,
-            .optimize = .ReleaseSmall,
-        });
-        exe.root_module.addImport("elfloader", b.createModule(.{ .root_source_file = b.path("src/elfloader.zig") }));
-        exe.root_module.unwind_tables = false;
-        exe.root_module.single_threaded = true;
-        b.installArtifact(exe);
-    }
+    addDebugExe(b, "elfdebug", "src/debug/elfdebug.zig", "elfloader", "src/elfloader.zig", resolveTarget(b, .x86_64, .linux, .musl));
 
     // peloaders for gen shellcode
     const peloaders_step = b.step("peloaders", "Build and ReleaseSmall peloaders dll and shellcode");
-
-    {
-        inline for (&.{ "x86", "x86_64" }) |arch| {
-            const target = resolveTarget(b, arch, .windows, .msvc);
-            const dll = b.addSharedLibrary(.{
-                .name = "peloader-" ++ arch,
-                .root_source_file = b.path("src/peloader.zig"),
-                .target = target,
-                .optimize = .ReleaseSmall,
-            });
-            dll.root_module.single_threaded = true;
-            const install = b.addInstallArtifact(dll, .{});
-            const sc_path = if (std.mem.eql(u8, arch, "x86")) "src/bin/peloader32.sc" else "src/bin/peloader64.sc";
-            const c = GenShellCode.create(b, install, sc_path);
-            peloaders_step.dependOn(&c.step);
-        }
+    for (windows_arches) |a| {
+        addShellcodeLoader(b, peloaders_step, b.fmt("peloader-{s}", .{a.name}), "src/peloader.zig", b.fmt("src/bin/peloader{s}.sc", .{a.bits}), resolveTarget(b, a.cpu, .windows, .msvc));
     }
 
     // dotnetloaders for gen shellcode
     const dotnetloaders_step = b.step("dotnetloaders", "Build and ReleaseSmall dotnetloaders dll and shellcode");
-
-    {
-        inline for (&.{ "x86", "x86_64" }) |arch| {
-            const target = resolveTarget(b, arch, .windows, .msvc);
-            const dll = b.addSharedLibrary(.{
-                .name = "dotnetloader-" ++ arch,
-                .root_source_file = b.path("src/dotnetloader.zig"),
-                .target = target,
-                .optimize = .ReleaseSmall,
-            });
-            dll.root_module.single_threaded = true;
-            const install = b.addInstallArtifact(dll, .{});
-            const sc_path = if (std.mem.eql(u8, arch, "x86")) "src/bin/dotnetloader32.sc" else "src/bin/dotnetloader64.sc";
-            const c = GenShellCode.create(b, install, sc_path);
-            dotnetloaders_step.dependOn(&c.step);
-        }
+    for (windows_arches) |a| {
+        addShellcodeLoader(b, dotnetloaders_step, b.fmt("dotnetloader-{s}", .{a.name}), "src/dotnetloader.zig", b.fmt("src/bin/dotnetloader{s}.sc", .{a.bits}), resolveTarget(b, a.cpu, .windows, .msvc));
     }
 
     // elfloaders for gen shellcode (x86_64-linux only)
     const elfloaders_step = b.step("elfloaders", "Build and ReleaseSmall elfloaders so and shellcode");
-
     {
-        const target = resolveTarget(b, "x86_64", .linux, .musl);
+        const target = resolveTarget(b, .x86_64, .linux, .musl);
         const so = b.addSharedLibrary(.{
             .name = "elfloader-x86_64",
             .root_source_file = b.path("src/elfloader.zig"),
@@ -113,13 +51,14 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseSmall,
         });
         so.root_module.single_threaded = true;
+        addWire(b, &so.root_module);
         const install = b.addInstallArtifact(so, .{});
         const c = GenElfShellCode.create(b, install);
         elfloaders_step.dependOn(&c.step);
     }
     // elfscloader for debug (x86_64-linux only)
     {
-        const target = resolveTarget(b, "x86_64", .linux, .musl);
+        const target = resolveTarget(b, .x86_64, .linux, .musl);
         const exe = b.addExecutable(.{
             .name = "elfscloader",
             .target = target,
@@ -131,7 +70,7 @@ pub fn build(b: *std.Build) void {
     }
     // test_elf for debug (x86_64-linux only)
     {
-        const target = resolveTarget(b, "x86_64", .linux, .musl);
+        const target = resolveTarget(b, .x86_64, .linux, .musl);
         const exe = b.addExecutable(.{
             .name = "test_elf",
             .target = target,
@@ -152,12 +91,12 @@ pub fn build(b: *std.Build) void {
         const gen = b.addExecutable(.{
             .name = "zigdonut",
             .root_source_file = b.path("src/generator.zig"),
-            .target = resolveTarget(b, "x86", .windows, .gnu),
+            .target = resolveTarget(b, .x86, .windows, .gnu),
             .optimize = .ReleaseSmall,
         });
         gen.root_module.unwind_tables = false;
-        var d = AddDeps.create(b, gen, genCpackages);
-        gen.step.dependOn(&d.step);
+        addWire(b, &gen.root_module);
+        addApultra(gen);
         gen.step.dependOn(peloaders_step);
         gen.step.dependOn(dotnetloaders_step);
         b.installArtifact(gen);
@@ -168,12 +107,12 @@ pub fn build(b: *std.Build) void {
         const gen = b.addExecutable(.{
             .name = "zigdonut",
             .root_source_file = b.path("src/generator.zig"),
-            .target = resolveTarget(b, "x86_64", .linux, .musl),
+            .target = resolveTarget(b, .x86_64, .linux, .musl),
             .optimize = .ReleaseSmall,
         });
         gen.root_module.unwind_tables = false;
-        var d = AddDeps.create(b, gen, genCpackages);
-        gen.step.dependOn(&d.step);
+        addWire(b, &gen.root_module);
+        addApultra(gen);
         gen.step.dependOn(peloaders_step);
         gen.step.dependOn(elfloaders_step);
         gen.step.dependOn(dotnetloaders_step);
@@ -190,7 +129,7 @@ pub fn build(b: *std.Build) void {
     // Host tests must be runnable on the build machine. On Windows avoid a
     // dependency on a locally installed MSVC toolchain by using the GNU ABI.
     const unit_target: std.Build.ResolvedTarget = if (is_windows)
-        resolveTarget(b, "x86_64", .windows, .gnu)
+        resolveTarget(b, .x86_64, .windows, .gnu)
     else
         b.host;
 
@@ -206,11 +145,11 @@ pub fn build(b: *std.Build) void {
     const test_static_step = b.step("test-static", "Check carved shellcode, relocations and imports");
 
     // Compile-only ABI checks for the 32-bit and 64-bit Windows layouts.
-    inline for (&.{ "x86", "x86_64" }) |arch| {
+    for (windows_arches) |a| {
         const abi_obj = b.addObject(.{
-            .name = "abi-check-" ++ arch,
+            .name = b.fmt("abi-check-{s}", .{a.name}),
             .root_source_file = b.path("test/unit/abi_check.zig"),
-            .target = resolveTarget(b, arch, .windows, .gnu),
+            .target = resolveTarget(b, a.cpu, .windows, .gnu),
             .optimize = .Debug,
         });
         addSrcImports(b, &abi_obj.root_module);
@@ -286,10 +225,10 @@ pub fn build(b: *std.Build) void {
     }
 
     const runners_step = b.step("runners", "Build Windows shellcode test runners");
-    inline for (&.{ .{ "x86", "32" }, .{ "x86_64", "64" } }) |t| {
+    for (windows_arches) |a| {
         const runner = b.addExecutable(.{
-            .name = "runner" ++ t[1],
-            .target = resolveTarget(b, t[0], .windows, .gnu),
+            .name = b.fmt("runner{s}", .{a.bits}),
+            .target = resolveTarget(b, a.cpu, .windows, .gnu),
             .optimize = .ReleaseSmall,
         });
         runner.addCSourceFile(.{ .file = b.path("test/tools/runner.c"), .flags = &.{"-D_WIN32_WINNT=0x0601"} });
@@ -324,19 +263,63 @@ pub fn build(b: *std.Build) void {
     test_all_step.dependOn(test_win_step);
 }
 
-/// Resolve a cross-compilation target from an arch name and OS/ABI pair.
+/// Resolve a cross-compilation target from a CPU arch and OS/ABI pair.
 fn resolveTarget(
     b: *std.Build,
-    comptime arch: []const u8,
-    comptime os_tag: std.Target.Os.Tag,
-    comptime abi: std.Target.Abi,
+    arch: std.Target.Cpu.Arch,
+    os_tag: std.Target.Os.Tag,
+    abi: std.Target.Abi,
 ) std.Build.ResolvedTarget {
-    const cpu_arch: std.Target.Cpu.Arch = if (std.mem.eql(u8, arch, "x86")) .x86 else .x86_64;
     return b.resolveTargetQuery(.{
-        .cpu_arch = cpu_arch,
+        .cpu_arch = arch,
         .os_tag = os_tag,
         .abi = abi,
     });
+}
+
+/// Windows debug harness: links a loader source module directly.
+fn addDebugExe(
+    b: *std.Build,
+    name: []const u8,
+    root: []const u8,
+    loader_name: []const u8,
+    loader_root: []const u8,
+    target: std.Build.ResolvedTarget,
+) void {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_source_file = b.path(root),
+        .target = target,
+        .optimize = .ReleaseSmall,
+    });
+    const loader = b.createModule(.{ .root_source_file = b.path(loader_root) });
+    addWire(b, loader);
+    exe.root_module.addImport(loader_name, loader);
+    exe.root_module.unwind_tables = false;
+    exe.root_module.single_threaded = true;
+    b.installArtifact(exe);
+}
+
+/// Build a loader DLL and carve `go..goEnd` into `sc_path`.
+fn addShellcodeLoader(
+    b: *std.Build,
+    step: *std.Build.Step,
+    name: []const u8,
+    root: []const u8,
+    sc_path: []const u8,
+    target: std.Build.ResolvedTarget,
+) void {
+    const dll = b.addSharedLibrary(.{
+        .name = name,
+        .root_source_file = b.path(root),
+        .target = target,
+        .optimize = .ReleaseSmall,
+    });
+    dll.root_module.single_threaded = true;
+    addWire(b, &dll.root_module);
+    const install = b.addInstallArtifact(dll, .{});
+    const carve = GenShellCode.create(b, install, sc_path);
+    step.dependOn(&carve.step);
 }
 
 fn addApultra(obj: *std.Build.Step.Compile) void {
@@ -357,13 +340,22 @@ fn addApultra(obj: *std.Build.Step.Compile) void {
     obj.linkLibC();
 }
 
-/// Map the project's `src/` files as anonymous modules so test roots can
+/// Give `module` access to the shared shellcode wire-layout module.
+fn addWire(b: *std.Build, module: *std.Build.Module) void {
+    module.addImport("wire", b.createModule(.{ .root_source_file = b.path("src/wire.zig") }));
+}
+
+/// Map the project's `src/` files as modules so test roots can
 /// `@import("struct")` etc. instead of escaping their module directory.
+/// They all share one `wire` module instance to avoid Zig's
+/// "file exists in multiple modules" error.
 fn addSrcImports(b: *std.Build, module: *std.Build.Module) void {
+    const wire = b.createModule(.{ .root_source_file = b.path("src/wire.zig") });
+    module.addImport("wire", wire);
     inline for (.{ "args", "depack", "dotnetabi", "dotnetblob", "envelope", "netpe", "struct" }) |name| {
-        module.addAnonymousImport(name, .{
-            .root_source_file = b.path("src/" ++ name ++ ".zig"),
-        });
+        const m = b.createModule(.{ .root_source_file = b.path("src/" ++ name ++ ".zig") });
+        m.addImport("wire", wire);
+        module.addImport(name, m);
     }
 }
 
@@ -686,87 +678,3 @@ const GenElfShellCode = struct {
     }
 };
 
-const CPackage = struct {
-    directory: string,
-    c_source_dir: string,
-    c_include_dirs: []const string,
-    c_source_flags: []const string,
-    windows_libs: []const string,
-    os: ?std.Target.Os.Tag = null,
-};
-
-const genCpackages: []const CPackage = &.{
-    CPackage{
-        .directory = "deps/apultra1.4.8/",
-        .c_include_dirs = &.{"inc"},
-        .c_source_dir = "src",
-        .c_source_flags = &.{
-            "-std=gnu99",
-        },
-        .windows_libs = &.{},
-    },
-};
-
-fn addDeps(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror!void {
-    _ = prog_node;
-    const self: *AddDeps = @fieldParentPtr("step", step);
-    const cpackages = self.packages;
-    const exe = self.exe;
-    const b = step.owner;
-    for (cpackages) |cpkg| {
-        if (cpkg.os) |os| {
-            if (os != exe.root_module.resolved_target.?.result.os.tag) {
-                continue;
-            }
-        }
-        if (exe.root_module.resolved_target.?.result.os.tag == .windows) {
-            // 链接windows库
-            for (cpkg.windows_libs) |lib| {
-                exe.linkSystemLibrary(lib);
-            }
-        }
-        for (cpkg.c_include_dirs) |inc| {
-            const path = b.pathJoin(&.{ cpkg.directory, inc });
-
-            exe.addIncludePath(b.path(path));
-        }
-        const srcpath = b.pathJoin(&.{ cpkg.directory, cpkg.c_source_dir });
-        var dir = std.fs.cwd().openDir(srcpath, .{ .iterate = true }) catch unreachable;
-        defer dir.close();
-        var walker = dir.walk(b.allocator) catch unreachable;
-        defer walker.deinit();
-        var fileList = std.ArrayList([]const u8).init(b.allocator);
-
-        while (walker.next() catch unreachable) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.path, ".c")) {
-                fileList.append(b.pathJoin(&.{ srcpath, entry.path })) catch unreachable;
-            }
-        }
-        const files = fileList.toOwnedSlice() catch unreachable;
-        exe.addCSourceFiles(.{ .files = files, .flags = cpkg.c_source_flags });
-        defer fileList.deinit();
-    }
-    exe.linkLibC();
-}
-
-/// add c package delay
-const AddDeps = struct {
-    step: std.Build.Step,
-    exe: *std.Build.Step.Compile,
-    packages: []const CPackage,
-    fn create(owner: *std.Build, exe: *std.Build.Step.Compile, packages: []const CPackage) *AddDeps {
-        const self = owner.allocator.create(AddDeps) catch unreachable;
-
-        self.* = .{
-            .step = std.Build.Step.init(.{
-                .id = .install_artifact,
-                .name = owner.fmt("add c deps for {s}", .{exe.name}),
-                .owner = owner,
-                .makeFn = addDeps,
-            }),
-            .exe = exe,
-            .packages = packages,
-        };
-        return self;
-    }
-};

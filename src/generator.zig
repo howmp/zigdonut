@@ -2,15 +2,15 @@ const std = @import("std");
 const cli = @import("args.zig");
 const dotnetblob = @import("dotnetblob.zig");
 const envelope = @import("envelope.zig");
-const rva2va = @import("peloader.zig").rva2va;
 const st = @import("struct.zig");
 const netpe = @import("netpe.zig");
 const c = @cImport({
     @cInclude("shrink.h");
     @cInclude("expand.h");
-    @cInclude("stdio.h");
-    @cInclude("stdlib.h");
 });
+
+const allocator = std.heap.c_allocator;
+const max_input_len = 1 << 30;
 
 fn usage() void {
     std.debug.print(
@@ -30,21 +30,32 @@ fn usage() void {
     , .{});
 }
 
+const Format = union(enum) {
+    dotnet: netpe.DotnetInfo,
+    pe: bool,
+    elf,
+};
+
+fn classify(data: []const u8) !Format {
+    const maybe_dotnet: ?netpe.DotnetInfo = netpe.detect(data) catch |err| switch (err) {
+        error.NotPE => null,
+        else => return error.InvalidPE,
+    };
+    if (maybe_dotnet) |info| return .{ .dotnet = info };
+
+    if (is64PE(data) catch null) |is64| return .{ .pe = is64 };
+
+    try is64DynElf(data);
+    return .elf;
+}
+
 pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
     if (argc <= 0) {
         usage();
         return 1;
     }
 
-    const allocator = std.heap.page_allocator;
-    const argv_slices = allocator.alloc([*:0]const u8, @intCast(argc)) catch {
-        std.debug.print("out of memory\n", .{});
-        return 1;
-    };
-    defer allocator.free(argv_slices);
-    for (argv_slices, 0..) |*slot, i| slot.* = argv[i];
-
-    const opts = cli.parse(argv_slices) catch |err| {
+    const opts = cli.parse(argv[0..@intCast(argc)]) catch |err| {
         std.debug.print("invalid arguments: {s}\n", .{@errorName(err)});
         usage();
         return 1;
@@ -63,101 +74,72 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         .{ opts.infile, opts.outfile, opts.wipe_header },
     );
 
-    const data = readFile(opts.infile) orelse {
-        std.debug.print("read file: {s} error\n", .{opts.infile});
+    const data = std.fs.cwd().readFileAlloc(allocator, opts.infile, max_input_len) catch |err| {
+        std.debug.print("read file: {s}: {s}\n", .{ opts.infile, @errorName(err) });
         return 2;
     };
-    defer c.free(data.ptr);
+    defer allocator.free(data);
 
-    // .NET assembly? (must be checked before the unmanaged PE path)
-    const maybe_dotnet: ?netpe.DotnetInfo = netpe.detect(data) catch |err| switch (err) {
-        error.NotPE => null,
-        else => {
-            std.debug.print("invalid PE: {s}\n", .{@errorName(err)});
-            return 3;
+    const format = classify(data) catch |err| {
+        std.debug.print("unsupported file format: {s} ({s})\n", .{ opts.infile, @errorName(err) });
+        return 3;
+    };
+
+    const result: anyerror!void = switch (format) {
+        .dotnet => |info| blk: {
+            std.debug.print(
+                ".NET {s}, runtime {s}, mixed {}\n",
+                .{ if (info.is_dll) "DLL" else "EXE", info.runtime[0..info.runtime_len], info.is_mixed },
+            );
+            if (info.is_mixed) {
+                std.debug.print("mixed-mode (native + managed) assemblies are not supported\n", .{});
+                return 3;
+            }
+            if (info.is_dll and (opts.cls.len == 0 or opts.method.len == 0)) {
+                std.debug.print(".NET DLL requires -c <class> and -m <method>\n", .{});
+                return 1;
+            }
+            break :blk writeDotnetShellCode(data, info, &opts);
+        },
+        .pe => |is64| blk: {
+            std.debug.print("is64 {}\n", .{is64});
+            break :blk writePeShellCode(data, is64, &opts);
+        },
+        .elf => blk: {
+            std.debug.print("is 64 Dyn ELF\n", .{});
+            break :blk writeElfShellCode(data, &opts);
         },
     };
-    if (maybe_dotnet) |info| {
-        std.debug.print(
-            ".NET {s}, runtime {s}, mixed {}\n",
-            .{ if (info.is_dll) "DLL" else "EXE", info.runtime[0..info.runtime_len], info.is_mixed },
-        );
-        if (info.is_mixed) {
-            std.debug.print("mixed-mode (native + managed) assemblies are not supported\n", .{});
-            return 3;
-        }
-        if (info.is_dll and (opts.cls.len == 0 or opts.method.len == 0)) {
-            std.debug.print(".NET DLL requires -c <class> and -m <method>\n", .{});
-            return 1;
-        }
-        writeDotnetShellCode(data, info, &opts) catch |err| {
-            std.debug.print("write file: {s} error: {s}\n", .{ opts.outfile, @errorName(err) });
-            return 4;
-        };
-        std.debug.print("write file ok\n", .{});
-        return 0;
-    }
 
-    // 尝试PE格式
-    if (is64PE(data)) |is64| {
-        std.debug.print("is64 {}\n", .{is64});
-        writeShellCode(data, is64, opts.outfile, opts.wipe_header) catch {
-            std.debug.print("write file: {s} error\n", .{opts.outfile});
-            return 4;
-        };
-        std.debug.print("write file ok\n", .{});
-        return 0;
-    } else |_| {
-        std.debug.print("not PE, trying ELF...\n", .{});
-    }
-
-    // 尝试ELF格式
-    if (is64DynElf(data)) |_| {
-        std.debug.print("is 64 Dyn ELF\n", .{});
-        elfWriteShellCode(data, opts.outfile) catch {
-            std.debug.print("write file: {s} error\n", .{opts.outfile});
-            return 4;
-        };
-        std.debug.print("write file ok\n", .{});
-        return 0;
-    } else |err| {
-        std.debug.print("{s}\n", .{@errorName(err)});
-    }
-
-    std.debug.print("unsupported file format: {s}\n", .{opts.infile});
-    return 3;
+    result catch |err| {
+        std.debug.print("write file: {s} error: {s}\n", .{ opts.outfile, @errorName(err) });
+        return 4;
+    };
+    std.debug.print("write file ok\n", .{});
+    return 0;
 }
-fn is64DynElf(data: []u8) !void {
-    if (data.len < @sizeOf(st.Elf64_Ehdr)) {
-        return error.NotELF;
-    }
-    var eh: *st.Elf64_Ehdr = @ptrCast(@alignCast(data.ptr));
-    if (!std.mem.eql(u8, eh.e_ident[0..st.SELFMAG], st.ELFMAG)) {
-        return error.NotELF;
-    }
-    if (eh.e_ident[st.EI_CLASS] != st.ELFCLASS64) {
-        return error.NotELFCLASS64;
-    }
-    if (eh.e_ident[st.EI_DATA] != st.ELFDATA2LSB) {
-        return error.ELFDATA2LSB;
-    }
-    if (eh.e_type != st.ET_DYN) {
-        return error.NotDYN;
-    }
-    if (eh.e_machine != st.EM_X86_64) {
-        return error.NotX86_64;
-    }
-}
-fn is64PE(data: []u8) !bool {
-    const dos: *st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(data.ptr));
-    if (dos.e_magic != 0x5A4D) {
-        return error.NotPE;
-    }
-    const nt = rva2va(*st.IMAGE_NT_HEADERS, data.ptr, @as(u32, @bitCast(dos.e_lfanew)));
-    if (nt.Signature != 0x00004550) {
-        return error.NotPE;
-    }
+
+fn is64PE(data: []const u8) !bool {
+    if (data.len < @sizeOf(st.IMAGE_DOS_HEADER)) return error.NotPE;
+    const dos: *const st.IMAGE_DOS_HEADER = @ptrCast(@alignCast(data.ptr));
+    if (dos.e_magic != 0x5A4D) return error.NotPE;
+
+    const nt_off: usize = @intCast(@as(u32, @bitCast(dos.e_lfanew)));
+    if (nt_off + @sizeOf(st.IMAGE_NT_HEADERS) > data.len) return error.NotPE;
+    const nt: *const st.IMAGE_NT_HEADERS = @ptrFromInt(@intFromPtr(data.ptr) + nt_off);
+    if (nt.Signature != 0x00004550) return error.NotPE;
+
     return nt.FileHeader.Machine == 0x8664;
+}
+
+fn is64DynElf(data: []const u8) !void {
+    if (data.len < @sizeOf(st.Elf64_Ehdr)) return error.NotELF;
+    const eh: *const st.Elf64_Ehdr = @ptrCast(@alignCast(data.ptr));
+    if (!std.mem.eql(u8, eh.e_ident[0..st.SELFMAG], st.ELFMAG)) return error.NotELF;
+    if (eh.e_ident[st.EI_CLASS] != st.ELFCLASS64) return error.NotELFCLASS64;
+    if (eh.e_ident[st.EI_DATA] != st.ELFDATA2LSB) return error.ELFDATA2LSB;
+    if (eh.e_type != st.ET_DYN) return error.NotDYN;
+    if (eh.e_machine != st.EM_X86_64) return error.NotX86_64;
 }
 
 const peloader32 = @embedFile("bin/peloader32.sc");
@@ -166,71 +148,22 @@ const elfloader64 = @embedFile("bin/elfloader64.sc");
 const dotnetloader32 = @embedFile("bin/dotnetloader32.sc");
 const dotnetloader64 = @embedFile("bin/dotnetloader64.sc");
 
-fn writeShellCode(data: []u8, is64: bool, outpath: [*:0]const u8, wipeHeader: bool) !void {
-    // compress
-    std.debug.print("compress...\n", .{});
-
-    const zipdata = try ap_compress(data);
-    defer c.free(zipdata.ptr);
-    std.debug.print("compressed({}%) {} -> {}\n", .{ zipdata.len * 100 / data.len, data.len, zipdata.len });
-
-    const loader_sc = if (is64) @as([]const u8, peloader64) else @as([]const u8, peloader32);
-    try writeEncryptedShellCode(.pe, data.len, zipdata, outpath, loader_sc, is64, wipeHeader);
+fn writePeShellCode(data: []const u8, is64: bool, opts: *const cli.Options) !void {
+    const loader_sc = if (is64) peloader64 else peloader32;
+    try writePacked(.pe, data, opts.outfile, loader_sc, is64, opts.wipe_header);
 }
 
-/// Write the shared "call + payload + pop + loader" envelope.
-/// `zipdata` is XORed in place by `envelope.encode`.
-fn writeEncryptedShellCode(
-    kind: envelope.Kind,
-    rawlen: usize,
-    zipdata: []u8,
-    outpath: [*:0]const u8,
-    loader_sc: []const u8,
-    is64: bool,
-    wipeHeader: bool,
-) !void {
-    var key: [envelope.key_len]u8 = undefined;
-    std.posix.getrandom(&key) catch unreachable;
-    std.debug.print("key: {s}\n", .{std.fmt.fmtSliceHexLower(&key)});
-
-    const total = envelope.encodedLen(kind, zipdata.len, loader_sc.len, is64);
-    const out = c.malloc(total) orelse return error.OutOfMemory;
-    defer c.free(out);
-
-    const sc = try envelope.encode(
-        @as([*]u8, @ptrCast(out))[0..total],
-        kind,
-        rawlen,
-        zipdata,
-        &key,
-        wipeHeader,
-        loader_sc,
-        is64,
-    );
-
-    const f = c.fopen(outpath, "wb") orelse return error.FileOpenFailed;
-    defer _ = c.fclose(f);
-    _ = c.fwrite(sc.ptr, 1, sc.len, f);
+fn writeElfShellCode(data: []const u8, opts: *const cli.Options) !void {
+    try writePacked(.elf, data, opts.outfile, elfloader64, true, false);
 }
 
-fn writeDotnetShellCode(data: []u8, info: netpe.DotnetInfo, opts: *const cli.Options) !void {
-    var runtime_buf: [64]u8 = undefined;
-    var runtime: []const u8 = opts.runtime;
-    if (runtime.len == 0 and info.runtime_len > 0) {
-        runtime = info.runtime[0..info.runtime_len];
-    }
-    if (runtime.len == 0) {
-        const default_runtime = "v4.0.30319";
-        @memcpy(runtime_buf[0..default_runtime.len], default_runtime);
-        runtime = runtime_buf[0..default_runtime.len];
-    }
-
-    if (runtime.len >= dotnetblob.max_name or opts.domain.len >= dotnetblob.max_name or
-        opts.cls.len >= dotnetblob.max_name or opts.method.len >= dotnetblob.max_name)
-    {
-        return error.NameTooLong;
-    }
-    if (opts.args.len > dotnetblob.max_args) return error.ArgsTooLong;
+fn writeDotnetShellCode(data: []const u8, info: netpe.DotnetInfo, opts: *const cli.Options) !void {
+    const runtime = if (opts.runtime.len != 0)
+        opts.runtime
+    else if (info.runtime_len != 0)
+        info.runtime[0..info.runtime_len]
+    else
+        "v4.0.30319";
 
     if (info.is_pe32_plus and opts.arch == .x86) {
         std.debug.print("warning: PE32+ assembly with -a x86; the CLR may reject it\n", .{});
@@ -248,9 +181,9 @@ fn writeDotnetShellCode(data: []u8, info: netpe.DotnetInfo, opts: *const cli.Opt
     };
     const raw_len = dotnetblob.encodedLen(input);
 
-    const blob = c.malloc(raw_len) orelse return error.OutOfMemory;
-    defer c.free(blob);
-    const b = try dotnetblob.write(@as([*]u8, @ptrCast(blob))[0..raw_len], input);
+    const blob = try allocator.alloc(u8, raw_len);
+    defer allocator.free(blob);
+    _ = try dotnetblob.write(blob, input);
 
     std.debug.print(
         "dotnet blob: {} bytes, type {}, runtime {s}, domain {s}, args {}\n",
@@ -260,52 +193,46 @@ fn writeDotnetShellCode(data: []u8, info: netpe.DotnetInfo, opts: *const cli.Opt
         std.debug.print("-w is ignored for .NET assemblies\n", .{});
     }
 
-    const zipdata = try ap_compress(b);
-    defer c.free(zipdata.ptr);
-    std.debug.print("compressed({}%) {} -> {}\n", .{ zipdata.len * 100 / raw_len, raw_len, zipdata.len });
-
     const is64 = opts.arch == .x64;
-    const loader_sc = if (is64) @as([]const u8, dotnetloader64) else @as([]const u8, dotnetloader32);
-    try writeEncryptedShellCode(.pe, raw_len, zipdata, opts.outfile, loader_sc, is64, false);
+    const loader_sc = if (is64) dotnetloader64 else dotnetloader32;
+    try writePacked(.pe, blob, opts.outfile, loader_sc, is64, false);
 }
 
-fn elfWriteShellCode(data: []u8, outpath: [*:0]const u8) !void {
-    // compress
-    std.debug.print("compress (elf)...\n", .{});
-
+/// Compress `data` and write the shared "call + payload + pop + loader"
+/// envelope. The payload is XORed in place by `envelope.encode`.
+fn writePacked(
+    kind: envelope.Kind,
+    data: []const u8,
+    outpath: []const u8,
+    loader_sc: []const u8,
+    is64: bool,
+    wipe_header: bool,
+) !void {
+    std.debug.print("compress...\n", .{});
     const zipdata = try ap_compress(data);
-    defer c.free(zipdata.ptr);
+    defer allocator.free(zipdata);
     std.debug.print("compressed({}%) {} -> {}\n", .{ zipdata.len * 100 / data.len, data.len, zipdata.len });
 
-    try writeEncryptedShellCode(.elf, data.len, zipdata, outpath, elfloader64, true, false);
-}
+    var key: [envelope.key_len]u8 = undefined;
+    std.posix.getrandom(&key) catch unreachable;
+    std.debug.print("key: {s}\n", .{std.fmt.fmtSliceHexLower(&key)});
 
-pub fn readFile(filename: [*:0]const u8) ?[]u8 {
-    const f = c.fopen(filename, "rb");
-    if (f == null) return null;
-    defer _ = c.fclose(f);
+    const total = envelope.encodedLen(kind, zipdata.len, loader_sc.len, is64);
+    const out = try allocator.alloc(u8, total);
+    defer allocator.free(out);
 
-    _ = c.fseek(f, 0, c.SEEK_END);
-    const size: usize = @intCast(c.ftell(f));
-    _ = c.fseek(f, 0, c.SEEK_SET);
-
-    const buf = c.malloc(size) orelse return null;
-    const nread = c.fread(buf, 1, size, f);
-    if (nread != size) {
-        c.free(buf);
-        return null;
-    }
-    return @as([*]u8, @ptrCast(buf))[0..size];
+    const sc = try envelope.encode(out, kind, data.len, zipdata, &key, wipe_header, loader_sc, is64);
+    try std.fs.cwd().writeFile(.{ .sub_path = outpath, .data = sc });
 }
 
 fn ap_compress(data: []const u8) ![]u8 {
-    const outlen: usize = c.apultra_get_max_compressed_size(data.len);
-    const buf = c.malloc(outlen) orelse return error.OutOfMemory;
-    const buf_ptr: [*c]u8 = @ptrCast(buf);
-    const rlen = c.apultra_compress(data.ptr, buf_ptr, data.len, outlen, 0, 0, 0, null, null);
-    if (rlen == @as(usize, @bitCast(@as(isize, -1)))) {
-        c.free(buf);
-        return error.Compress;
-    }
-    return @as([*]u8, @ptrCast(buf))[0..rlen];
+    const max_len: usize = c.apultra_get_max_compressed_size(data.len);
+    const buf = try allocator.alloc(u8, max_len);
+    errdefer allocator.free(buf);
+
+    const written = c.apultra_compress(data.ptr, buf.ptr, data.len, max_len, 0, 0, 0, null, null);
+    if (written == @as(usize, @bitCast(@as(isize, -1)))) return error.Compress;
+    // c_allocator ignores the slice length when freeing, so the shorter
+    // view returned here is safe.
+    return buf[0..written];
 }

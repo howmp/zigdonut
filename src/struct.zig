@@ -170,21 +170,10 @@ pub const IMAGE_EXPORT_DIRECTORY = extern struct {
     AddressOfNameOrdinals: windows.DWORD,
 };
 
-pub const IMAGE_DIRECTORY_ENTRY_EXPORT = @as(c_int, 0);
-pub const IMAGE_DIRECTORY_ENTRY_IMPORT = @as(c_int, 1);
-pub const IMAGE_DIRECTORY_ENTRY_RESOURCE = @as(c_int, 2);
-pub const IMAGE_DIRECTORY_ENTRY_EXCEPTION = @as(c_int, 3);
-pub const IMAGE_DIRECTORY_ENTRY_SECURITY = @as(c_int, 4);
-pub const IMAGE_DIRECTORY_ENTRY_BASERELOC = @as(c_int, 5);
-pub const IMAGE_DIRECTORY_ENTRY_DEBUG = @as(c_int, 6);
-pub const IMAGE_DIRECTORY_ENTRY_ARCHITECTURE = @as(c_int, 7);
-pub const IMAGE_DIRECTORY_ENTRY_GLOBALPTR = @as(c_int, 8);
-pub const IMAGE_DIRECTORY_ENTRY_TLS = @as(c_int, 9);
-pub const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG = @as(c_int, 10);
-pub const IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT = @as(c_int, 11);
-pub const IMAGE_DIRECTORY_ENTRY_IAT = @as(c_int, 12);
-pub const IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT = @as(c_int, 13);
-pub const IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR = @as(c_int, 14);
+pub const IMAGE_DIRECTORY_ENTRY_EXPORT = 0;
+pub const IMAGE_DIRECTORY_ENTRY_IMPORT = 1;
+pub const IMAGE_DIRECTORY_ENTRY_BASERELOC = 5;
+pub const IMAGE_DIRECTORY_ENTRY_TLS = 9;
 
 pub const IMAGE_SECTION_HEADER = extern struct {
     Name: [8]windows.UCHAR,
@@ -257,7 +246,6 @@ pub const IMAGE_FILE_RELOCS_STRIPPED = 0x0001;
 pub const IMAGE_FILE_DLL = 0x2000;
 
 pub const IMAGE_SCN_MEM_EXECUTE = 0x20000000;
-pub const IMAGE_SCN_MEM_READ = 0x40000000;
 pub const IMAGE_SCN_MEM_WRITE = 0x80000000;
 
 pub const DLL_PROCESS_ATTACH = 1;
@@ -273,18 +261,7 @@ pub const UNWIND_INFO_HDR = packed struct {
     FrameRegister: u4,
     FrameOffset: u4,
 };
-pub const WIN32_WIN_NT_NT4: u16 = 0x0400;
-pub const WIN32_WIN_NT_WIN2_K: u16 = 0x0500;
-pub const WIN32_WIN_NT_WINXP: u16 = 0x0501;
-pub const WIN32_WIN_NT_WS03: u16 = 0x0502;
-pub const WIN32_WIN_NT_WIN6: u16 = 0x0600;
-pub const WIN32_WIN_NT_VISTA: u16 = 0x0600;
-pub const WIN32_WIN_NT_WS08: u16 = 0x0600;
-pub const WIN32_WIN_NT_LONGHORN: u16 = 0x0600;
-pub const WIN32_WIN_NT_WIN7: u16 = 0x0601;
-pub const WIN32_WIN_NT_WIN8: u16 = 0x0602;
 pub const WIN32_WIN_NT_WINBLUE: u16 = 0x0603;
-pub const WIN32_WIN_NT_WIN10: u16 = 0x0A00;
 
 // elf
 

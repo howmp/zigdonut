@@ -18,6 +18,7 @@
 //! host unit tests and inside the position-independent Windows loader.
 
 const std = @import("std");
+const wire = @import("wire");
 
 pub const magic: u32 = 0x314E4C44; // "DLN1" as little-endian bytes
 pub const version: u32 = 1;
@@ -43,8 +44,24 @@ pub const Header = extern struct {
     reserved: u16,
 };
 
-/// Must stay `inline`: the loader shellcode is carved as [go, goEnd), so an
-/// out-of-line helper emitted after goEnd would be missing from the payload.
+pub const Input = struct {
+    typ: u32,
+    runtime: []const u8 = "",
+    domain: []const u8 = "",
+    cls: []const u8 = "",
+    method: []const u8 = "",
+    args: []const u8 = "",
+    assembly: []const u8,
+};
+
+// `parse` runs inside the carved shellcode. Keep these byte-by-byte helpers
+// instead of `wire.rd16/rd32`: the `std.mem.readInt` form lets LLVM's SLP
+// vectorizer fold the five length loads into one SSE load and compare them
+// with masks stored in .rdata, which breaks the "no .rdata reference inside
+// go..goEnd" invariant (check_shellcode catches it).
+//
+// They must stay `inline`: an out-of-line helper emitted after goEnd would be
+// missing from the payload.
 inline fn rd16(p: []const u8, off: usize) u16 {
     return @as(u16, p[off]) | (@as(u16, p[off + 1]) << 8);
 }
@@ -55,28 +72,6 @@ inline fn rd32(p: []const u8, off: usize) u32 {
         (@as(u32, p[off + 2]) << 16) |
         (@as(u32, p[off + 3]) << 24);
 }
-
-inline fn wr16(p: []u8, off: usize, v: u16) void {
-    p[off] = @truncate(v);
-    p[off + 1] = @truncate(v >> 8);
-}
-
-inline fn wr32(p: []u8, off: usize, v: u32) void {
-    p[off] = @truncate(v);
-    p[off + 1] = @truncate(v >> 8);
-    p[off + 2] = @truncate(v >> 16);
-    p[off + 3] = @truncate(v >> 24);
-}
-
-pub const Input = struct {
-    typ: u32,
-    runtime: []const u8 = "",
-    domain: []const u8 = "",
-    cls: []const u8 = "",
-    method: []const u8 = "",
-    args: []const u8 = "",
-    assembly: []const u8,
-};
 
 pub const WriteError = error{
     InvalidType,
@@ -101,15 +96,15 @@ pub fn write(buf: []u8, in: Input) WriteError![]u8 {
     if (buf.len < total) return error.BufferTooSmall;
 
     @memset(buf[0..header_len], 0);
-    wr32(buf, 0, magic);
-    wr32(buf, 4, version);
-    wr32(buf, 8, in.typ);
-    wr32(buf, 12, @intCast(in.assembly.len));
-    wr16(buf, 16, @intCast(in.runtime.len));
-    wr16(buf, 18, @intCast(in.domain.len));
-    wr16(buf, 20, @intCast(in.cls.len));
-    wr16(buf, 22, @intCast(in.method.len));
-    wr16(buf, 24, @intCast(in.args.len));
+    wire.wr32(buf, 0, magic);
+    wire.wr32(buf, 4, version);
+    wire.wr32(buf, 8, in.typ);
+    wire.wr32(buf, 12, @intCast(in.assembly.len));
+    wire.wr16(buf, 16, @intCast(in.runtime.len));
+    wire.wr16(buf, 18, @intCast(in.domain.len));
+    wire.wr16(buf, 20, @intCast(in.cls.len));
+    wire.wr16(buf, 22, @intCast(in.method.len));
+    wire.wr16(buf, 24, @intCast(in.args.len));
 
     var off: usize = header_len;
     @memcpy(buf[off .. off + in.runtime.len], in.runtime);

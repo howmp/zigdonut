@@ -155,7 +155,7 @@ pub fn main() !void {
     const raw = try allocator.alloc(u8, parsed.rawlen);
     defer allocator.free(raw);
     @memset(raw, 0);
-    depack.aP_depack(@ptrCast(encrypted.ptr), @ptrCast(raw.ptr));
+    depack.depack(encrypted, raw);
 
     if (opts.raw_out) |raw_path| {
         std.fs.cwd().writeFile(.{ .sub_path = raw_path, .data = raw }) catch |err| {

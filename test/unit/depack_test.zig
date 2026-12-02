@@ -20,7 +20,7 @@ fn roundTrip(data: []const u8) !void {
     defer allocator.free(output);
     @memset(output, 0xCC);
 
-    depack.aP_depack(@ptrCast(compressed.ptr), @ptrCast(output.ptr));
+    depack.depack(compressed, output);
     try std.testing.expectEqualSlices(u8, data, output);
 }
 
@@ -62,6 +62,6 @@ test "fixed apultra vector" {
     };
     const expected = "zigdonut/apultra fixed vector\n" ** 4;
     var output: [expected.len]u8 = undefined;
-    depack.aP_depack(@ptrCast(&compressed), @ptrCast(&output));
+    depack.depack(&compressed, &output);
     try std.testing.expectEqualSlices(u8, expected, &output);
 }

@@ -15,8 +15,8 @@ pub const Options = struct {
     args: []const u8 = "",
     runtime: []const u8 = "",
     domain: []const u8 = "",
-    infile: [*:0]const u8 = "",
-    outfile: [*:0]const u8 = "",
+    infile: []const u8 = "",
+    outfile: []const u8 = "",
     help: bool = false,
 };
 
@@ -43,7 +43,7 @@ pub fn parse(argv: []const [*:0]const u8) ParseError!Options {
     if (argv.len == 0) return error.NoProgramName;
 
     var opts = Options{};
-    var pos: [2][*:0]const u8 = undefined;
+    var pos: [2][]const u8 = undefined;
     var npos: usize = 0;
 
     var i: usize = 1;
@@ -89,7 +89,7 @@ pub fn parse(argv: []const [*:0]const u8) ParseError!Options {
         }
 
         if (npos >= pos.len) return error.TooManyPositionals;
-        pos[npos] = argv[i];
+        pos[npos] = a;
         npos += 1;
     }
 

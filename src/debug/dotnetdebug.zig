@@ -9,18 +9,6 @@
 const std = @import("std");
 const loader = @import("dotnetloader");
 
-fn put16(p: []u8, off: usize, v: u16) void {
-    p[off] = @truncate(v);
-    p[off + 1] = @truncate(v >> 8);
-}
-
-fn put32(p: []u8, off: usize, v: u32) void {
-    p[off] = @truncate(v);
-    p[off + 1] = @truncate(v >> 8);
-    p[off + 2] = @truncate(v >> 16);
-    p[off + 3] = @truncate(v >> 24);
-}
-
 fn buildBlob(
     allocator: std.mem.Allocator,
     assembly: []const u8,
@@ -31,36 +19,19 @@ fn buildBlob(
     method: []const u8,
     args: []const u8,
 ) ![]u8 {
-    if (runtime.len >= loader.max_name or domain.len >= loader.max_name or
-        cls.len >= loader.max_name or method.len >= loader.max_name) return error.NameTooLong;
-    if (args.len > loader.max_args) return error.ArgsTooLong;
-
-    const total = loader.blob_header_len + runtime.len + domain.len + cls.len + method.len + args.len + assembly.len;
-    const blob = try allocator.alloc(u8, total);
-    @memset(blob[0..loader.blob_header_len], 0);
-    put32(blob, 0, loader.blob_magic);
-    put32(blob, 4, loader.blob_version);
-    put32(blob, 8, typ);
-    put32(blob, 12, @intCast(assembly.len));
-    put16(blob, 16, @intCast(runtime.len));
-    put16(blob, 18, @intCast(domain.len));
-    put16(blob, 20, @intCast(cls.len));
-    put16(blob, 22, @intCast(method.len));
-    put16(blob, 24, @intCast(args.len));
-
-    var off: usize = loader.blob_header_len;
-    @memcpy(blob[off .. off + runtime.len], runtime);
-    off += runtime.len;
-    @memcpy(blob[off .. off + domain.len], domain);
-    off += domain.len;
-    @memcpy(blob[off .. off + cls.len], cls);
-    off += cls.len;
-    @memcpy(blob[off .. off + method.len], method);
-    off += method.len;
-    @memcpy(blob[off .. off + args.len], args);
-    off += args.len;
-    @memcpy(blob[off .. off + assembly.len], assembly);
-    return blob;
+    const input = loader.blob_format.Input{
+        .typ = typ,
+        .runtime = runtime,
+        .domain = domain,
+        .cls = cls,
+        .method = method,
+        .args = args,
+        .assembly = assembly,
+    };
+    const buf = try allocator.alloc(u8, loader.blob_format.encodedLen(input));
+    errdefer allocator.free(buf);
+    _ = try loader.blob_format.write(buf, input);
+    return buf;
 }
 
 fn usage() void {
@@ -91,17 +62,17 @@ pub fn main() void {
     defer allocator.free(assembly);
 
     if (std.mem.endsWith(u8, path, ".sc")) {
-        if (assembly.len < 142) {
+        if (assembly.len < loader.wire.pe_header_len) {
             std.debug.print("shellcode too short\n", .{});
             return;
         }
-        const rc = loader.go(@ptrCast(assembly.ptr + 5));
+        const rc = loader.go(@ptrCast(assembly.ptr + loader.wire.info_off));
         std.debug.print("dotnetloader go result: {d}\n", .{rc});
         std.process.exit(@truncate(rc));
     }
 
-    var typ: u32 = loader.blob_type_net_exe;
-    if (argv.len >= 3 and std.mem.eql(u8, argv[2], "dll")) typ = loader.blob_type_net_dll;
+    var typ: u32 = loader.blob_format.type_exe;
+    if (argv.len >= 3 and std.mem.eql(u8, argv[2], "dll")) typ = loader.blob_format.type_dll;
 
     const cls: []const u8 = if (argv.len >= 4) argv[3] else "";
     const method: []const u8 = if (argv.len >= 5) argv[4] else "";

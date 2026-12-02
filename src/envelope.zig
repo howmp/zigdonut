@@ -12,14 +12,15 @@
 //! the pop instruction, i.e. 137 + packlen for PE and 136 + packlen for ELF.
 
 const std = @import("std");
+const wire = @import("wire");
 
 pub const Kind = enum { pe, elf };
 
-pub const pe_info_len: usize = 137;
-pub const elf_info_len: usize = 136;
-pub const pe_header_len: usize = 142; // E8 + instlen + pe_info_len
-pub const elf_header_len: usize = 141; // E8 + instlen + elf_info_len
-pub const key_len: usize = 128;
+pub const key_len = wire.key_len;
+pub const pe_info_len = wire.pe_info_len;
+pub const elf_info_len = wire.elf_info_len;
+pub const pe_header_len = wire.pe_header_len;
+pub const elf_header_len = wire.elf_header_len;
 
 pub const EncodeError = error{
     BufferTooSmall,
@@ -28,23 +29,9 @@ pub const EncodeError = error{
 
 pub fn encodedLen(kind: Kind, packlen: usize, loader_len: usize, is64: bool) usize {
     return switch (kind) {
-        .pe => pe_header_len + packlen + 1 + (if (is64) @as(usize, 0) else 3) + loader_len,
-        .elf => elf_header_len + packlen + 2 + loader_len,
+        .pe => pe_header_len + packlen + wire.pe_trailer_len(is64) + loader_len,
+        .elf => elf_header_len + packlen + wire.elf_trailer_len + loader_len,
     };
-}
-
-fn rd32(p: []const u8, off: usize) u32 {
-    return @as(u32, p[off]) |
-        (@as(u32, p[off + 1]) << 8) |
-        (@as(u32, p[off + 2]) << 16) |
-        (@as(u32, p[off + 3]) << 24);
-}
-
-fn wr32(p: []u8, off: usize, v: u32) void {
-    p[off] = @truncate(v);
-    p[off + 1] = @truncate(v >> 8);
-    p[off + 2] = @truncate(v >> 16);
-    p[off + 3] = @truncate(v >> 24);
 }
 
 /// Write one envelope into `buf`. `payload` is XORed in place, matching the
@@ -72,13 +59,13 @@ pub fn encode(
     const instlen = info_len + payload.len;
     if (instlen > std.math.maxInt(u32)) return error.TooLarge;
 
-    buf[0] = 0xE8;
-    wr32(buf, 1, @intCast(instlen));
-    wr32(buf, 5, @intCast(rawlen));
-    wr32(buf, 9, @intCast(payload.len));
-    @memcpy(buf[13 .. 13 + key_len], key);
+    buf[0] = wire.call_opcode;
+    wire.wr32(buf, wire.instlen_off, @intCast(instlen));
+    wire.wr32(buf, wire.info_off + wire.rawlen_off, @intCast(rawlen));
+    wire.wr32(buf, wire.info_off + wire.packlen_off, @intCast(payload.len));
+    @memcpy(buf[wire.info_off + wire.key_off ..][0..key_len], key);
 
-    var off: usize = 13 + key_len;
+    var off: usize = wire.info_off + wire.key_off + key_len;
     if (kind == .pe) {
         buf[off] = if (wipe) 1 else 0;
         off += 1;
@@ -88,19 +75,16 @@ pub fn encode(
 
     switch (kind) {
         .pe => {
-            buf[off] = 0x59;
+            buf[off] = wire.pop_pe;
             off += 1;
             if (!is64) {
-                buf[off] = 0x5A;
-                buf[off + 1] = 0x51;
-                buf[off + 2] = 0x52;
-                off += 3;
+                @memcpy(buf[off..][0..wire.pop_pe_x86.len], &wire.pop_pe_x86);
+                off += wire.pop_pe_x86.len;
             }
         },
         .elf => {
-            buf[off] = 0x41;
-            buf[off + 1] = 0x58;
-            off += 2;
+            @memcpy(buf[off..][0..wire.pop_elf.len], &wire.pop_elf);
+            off += wire.pop_elf.len;
         },
     }
 
@@ -136,29 +120,29 @@ pub const ParseError = error{
 /// Validate and split a generated shellcode envelope. The payload is left
 /// encrypted; use `key` to XOR it before decompression.
 pub fn parse(sc: []const u8) ParseError!Parsed {
-    if (sc.len < 13 + key_len) return error.TooSmall;
-    if (sc[0] != 0xE8) return error.BadCall;
+    if (sc.len < wire.info_off + wire.key_off + key_len) return error.TooSmall;
+    if (sc[0] != wire.call_opcode) return error.BadCall;
 
-    const instlen: usize = rd32(sc, 1);
-    const rawlen: usize = rd32(sc, 5);
-    const packlen: usize = rd32(sc, 9);
+    const instlen: usize = wire.rd32(sc, wire.instlen_off);
+    const rawlen: usize = wire.rd32(sc, wire.info_off + wire.rawlen_off);
+    const packlen: usize = wire.rd32(sc, wire.info_off + wire.packlen_off);
     if (rawlen == 0 or packlen == 0) return error.BadPackLen;
 
-    const key: *const [key_len]u8 = @ptrCast(&sc[13]);
+    const key: *const [key_len]u8 = @ptrCast(&sc[wire.info_off + wire.key_off]);
 
     if (instlen == pe_info_len + packlen) {
-        if (sc.len < pe_header_len + packlen + 1) return error.Truncated;
+        if (sc.len < pe_header_len + packlen + wire.pe_trailer_len(true)) return error.Truncated;
         const trailer_off = pe_header_len + packlen;
-        if (sc[trailer_off] != 0x59) return error.BadTrailer;
+        if (sc[trailer_off] != wire.pop_pe) return error.BadTrailer;
 
         const x86_trailer = trailer_off + 1;
         var loader_off = trailer_off + 1;
         var is64 = true;
-        if (sc.len >= x86_trailer + 3 and
-            sc[x86_trailer] == 0x5A and sc[x86_trailer + 1] == 0x51 and sc[x86_trailer + 2] == 0x52)
+        if (sc.len >= x86_trailer + wire.pop_pe_x86.len and
+            std.mem.eql(u8, sc[x86_trailer..][0..wire.pop_pe_x86.len], &wire.pop_pe_x86))
         {
             is64 = false;
-            loader_off = x86_trailer + 3;
+            loader_off = x86_trailer + wire.pop_pe_x86.len;
         }
         if (loader_off >= sc.len) return error.Truncated;
 
@@ -168,7 +152,7 @@ pub fn parse(sc: []const u8) ParseError!Parsed {
             .rawlen = rawlen,
             .packlen = packlen,
             .key = key,
-            .wipe = sc[pe_header_len - 1],
+            .wipe = sc[wire.info_off + wire.wipe_off],
             .payload = sc[pe_header_len .. pe_header_len + packlen],
             .loader = sc[loader_off..],
             .header_len = pe_header_len,
@@ -178,9 +162,9 @@ pub fn parse(sc: []const u8) ParseError!Parsed {
 
     if (instlen == elf_info_len + packlen) {
         const trailer_off = elf_header_len + packlen;
-        if (sc.len < trailer_off + 2) return error.Truncated;
-        if (sc[trailer_off] != 0x41 or sc[trailer_off + 1] != 0x58) return error.BadTrailer;
-        const loader_off = trailer_off + 2;
+        if (sc.len < trailer_off + wire.elf_trailer_len) return error.Truncated;
+        if (!std.mem.eql(u8, sc[trailer_off..][0..wire.elf_trailer_len], &wire.pop_elf)) return error.BadTrailer;
+        const loader_off = trailer_off + wire.elf_trailer_len;
         if (loader_off >= sc.len) return error.Truncated;
 
         return .{
@@ -193,7 +177,7 @@ pub fn parse(sc: []const u8) ParseError!Parsed {
             .payload = sc[elf_header_len .. elf_header_len + packlen],
             .loader = sc[loader_off..],
             .header_len = elf_header_len,
-            .trailer_len = 2,
+            .trailer_len = wire.elf_trailer_len,
         };
     }
 

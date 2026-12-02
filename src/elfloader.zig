@@ -2,9 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const depack = @import("depack.zig");
 const elf = @import("struct.zig");
+const wire = @import("wire");
 const linux = std.os.linux;
-const string = []const u8;
-
 pub const std_options: std.Options = .{
     .log_level = if (builtin.output_mode == .Exe) .info else .err,
 };
@@ -408,26 +407,21 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
         }
     }
 
-    var p = data;
-    // 1. 读取rlen和packlen
-    const ptr: [*c]align(1) u32 = @ptrCast(p);
-    const rlen = ptr[0];
-    const packlen = ptr[1];
-    p += 8;
+    const info = data[0..wire.elf_info_len];
+    const rlen: usize = wire.rd32(info, wire.rawlen_off);
+    const packlen: usize = wire.rd32(info, wire.packlen_off);
 
     if (rlen < packlen) {
-        std.log.info("[x]rlen <= packlen", .{});
+        std.log.info("[x]rlen < packlen", .{});
         sys_exit(1);
     }
 
-    // 2. 读取key
-    const keyBytes = p[0..128];
-    p += 128;
+    const keyBytes = info[wire.key_off..][0..wire.key_len];
 
     std.log.info("[+]rlen:{} packlen:{}", .{ rlen, packlen });
     std.log.info("[+]keyBytes: {s}", .{std.fmt.fmtSliceHexLower(keyBytes)});
     // 3. 解密数据
-    var packdata = p[0..packlen];
+    var packdata = (data + wire.elf_info_len)[0..packlen];
     for (0..packdata.len) |j| {
         packdata[j] ^= keyBytes[j % keyBytes.len];
     }
@@ -438,7 +432,7 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
         sys_exit(2);
     }
     std.log.info("[+]decompress src:0x{X} dst:0x{X}", .{ @intFromPtr(packdata.ptr), unpacked_addr });
-    _ = depack.aP_depack(packdata.ptr, @ptrFromInt(unpacked_addr));
+    depack.depack(packdata, @as([*]u8, @ptrFromInt(unpacked_addr))[0..rlen]);
     // 6. 调用load_and_run
     const unpacked: [*c]u8 = @ptrFromInt(unpacked_addr);
     load_and_run(unpacked, rlen, argc, argv, envp);

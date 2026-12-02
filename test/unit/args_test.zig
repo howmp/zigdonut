@@ -9,8 +9,8 @@ test "defaults: infile outfile uses x64 and no wipe" {
     const opts = try cli.parse(&.{ "zigdonut", "in.bin", "out.sc" });
     try std.testing.expect(!opts.wipe_header);
     try std.testing.expectEqual(cli.Arch.x64, opts.arch);
-    try expectString("in.bin", std.mem.span(opts.infile));
-    try expectString("out.sc", std.mem.span(opts.outfile));
+    try expectString("in.bin", opts.infile);
+    try expectString("out.sc", opts.outfile);
     try std.testing.expectEqualStrings("", opts.cls);
     try std.testing.expectEqualStrings("", opts.method);
     try std.testing.expectEqualStrings("", opts.args);
