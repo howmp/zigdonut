@@ -98,7 +98,9 @@ pub fn build(b: *std.Build) void {
         gen.root_module.unwind_tables = false;
         addWire(b, &gen.root_module);
         addApultra(gen);
+        // Both generators embed all five .sc files, including the ELF loader.
         gen.step.dependOn(peloaders_step);
+        gen.step.dependOn(elfloaders_step);
         gen.step.dependOn(dotnetloaders_step);
         b.installArtifact(gen);
     }
