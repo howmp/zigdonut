@@ -59,10 +59,10 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString
 }
 Pass "native ARM64 host"
 
-$fixture = Join-Path $OutDir "hello_arm64_tls.exe"
+$fixture = Join-Path $OutDir "test_pe_arm64.exe"
 $compiled = Invoke-Native -File "zig" -Arguments @(
     "cc", "-target", "aarch64-windows-gnu", "-O2",
-    "-o", $fixture, "testdata/pe/hello_arm64.c"
+    "-o", $fixture, "testdata/pe/test_pe.c"
 )
 if ($compiled.Code -ne 0) {
     Write-Host $compiled.Stdout
@@ -71,7 +71,7 @@ if ($compiled.Code -ne 0) {
 }
 Pass "compile ARM64 TLS fixture"
 
-$sc = Join-Path $OutDir "hello_arm64_tls.sc"
+$sc = Join-Path $OutDir "test_pe_arm64.sc"
 $generated = Invoke-Native -File $Generator -Arguments @($fixture, $sc)
 if ($generated.Code -ne 0) {
     Write-Host $generated.Stdout
@@ -85,7 +85,7 @@ if ($ran.Code -ne 0) {
     Show-DebugDiagnostics $sc
     Fail "execute ARM64 shellcode (exit $($ran.Code))"
 }
-if (-not $ran.Stdout.Contains("hello arm64 tls=8")) {
+if (-not $ran.Stdout.Contains("test pe tls=8")) {
     Write-Host $ran.Stdout
     Write-Host $ran.Stderr
     Show-DebugDiagnostics $sc

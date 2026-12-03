@@ -35,7 +35,7 @@ fn usage() void {
 const Format = union(enum) {
     dotnet: netpe.DotnetInfo,
     pe: validate.PeKind,
-    elf,
+    elf: validate.ElfKind,
 };
 
 fn classify(data: []const u8) !Format {
@@ -54,8 +54,7 @@ fn classify(data: []const u8) !Format {
     };
     if (maybe_pe) |kind| return .{ .pe = kind };
 
-    try validate.validateElf(data);
-    return .elf;
+    return .{ .elf = try validate.validateElfInfo(data) };
 }
 
 pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
@@ -114,9 +113,9 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
             std.debug.print("pe arch: {s}\n", .{@tagName(kind)});
             break :blk writePeShellCode(data, kind, &opts);
         },
-        .elf => blk: {
-            std.debug.print("is 64 Dyn ELF\n", .{});
-            break :blk writeElfShellCode(data, &opts);
+        .elf => |kind| blk: {
+            std.debug.print("elf arch: {s}\n", .{@tagName(kind)});
+            break :blk writeElfShellCode(data, kind, &opts);
         },
     };
 
@@ -132,13 +131,16 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
     return 0;
 }
 
-const peloader32 = @embedFile("bin/peloader32.sc");
-const peloader64 = @embedFile("bin/peloader64.sc");
-const peloaderArm64 = @embedFile("bin/peloaderarm64.sc");
-const elfloader64 = @embedFile("bin/elfloader64.sc");
-const dotnetloader32 = @embedFile("bin/dotnetloader32.sc");
-const dotnetloader64 = @embedFile("bin/dotnetloader64.sc");
-const dotnetloaderArm64 = @embedFile("bin/dotnetloaderarm64.sc");
+const peloader32 = @embedFile("bin/peloader_x86.sc");
+const peloader64 = @embedFile("bin/peloader_x64.sc");
+const peloaderArm64 = @embedFile("bin/peloader_arm64.sc");
+const elfloader32 = @embedFile("bin/elfloader_x86.sc");
+const elfloader64 = @embedFile("bin/elfloader_x64.sc");
+const elfloaderArm64 = @embedFile("bin/elfloader_arm64.sc");
+const elfloaderRiscv64 = @embedFile("bin/elfloader_riscv64.sc");
+const dotnetloader32 = @embedFile("bin/dotnetloader_x86.sc");
+const dotnetloader64 = @embedFile("bin/dotnetloader_x64.sc");
+const dotnetloaderArm64 = @embedFile("bin/dotnetloader_arm64.sc");
 
 fn peArch(kind: validate.PeKind) envelope.Arch {
     return switch (kind) {
@@ -165,8 +167,20 @@ fn writePeShellCode(data: []const u8, kind: validate.PeKind, opts: *const cli.Op
     try writePacked(.pe, data, opts.outfile, loader_sc, peArch(kind), opts.wipe_header);
 }
 
-fn writeElfShellCode(data: []const u8, opts: *const cli.Options) !void {
-    try writePacked(.elf, data, opts.outfile, elfloader64, .x64, false);
+fn writeElfShellCode(data: []const u8, kind: validate.ElfKind, opts: *const cli.Options) !void {
+    const loader_sc = switch (kind) {
+        .x86 => elfloader32,
+        .x64 => elfloader64,
+        .arm64 => elfloaderArm64,
+        .riscv64 => elfloaderRiscv64,
+    };
+    const arch: envelope.Arch = switch (kind) {
+        .x86 => .x86,
+        .x64 => .x64,
+        .arm64 => .arm64,
+        .riscv64 => .riscv64,
+    };
+    try writePacked(.elf, data, opts.outfile, loader_sc, arch, false);
 }
 
 fn writeDotnetShellCode(data: []const u8, info: netpe.DotnetInfo, opts: *const cli.Options) !void {

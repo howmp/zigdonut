@@ -26,6 +26,7 @@ pub const Error = error{
 };
 
 pub const PeKind = enum { x86, x64, arm64 };
+pub const ElfKind = enum { x86, x64, arm64, riscv64 };
 
 const pe32_magic = 0x10B;
 const pe32_plus_magic = 0x20B;
@@ -40,6 +41,7 @@ const dt_relasz: i64 = 8;
 const dt_relaent: i64 = 9;
 const dt_rel: i64 = 17;
 const dt_relsz: i64 = 18;
+const dt_relent: i64 = 19;
 const dt_relrsz: i64 = 35;
 const dt_relr: i64 = 36;
 const pt_interp: u32 = 3;
@@ -423,13 +425,192 @@ inline fn elfRelType(info: u64) u32 {
     return @truncate(info);
 }
 
+fn checkElfMachine(data: []const u8) Error!ElfKind {
+    return switch (rd16(data, 18)) {
+        elf.EM_386 => .x86,
+        elf.EM_X86_64 => .x64,
+        elf.EM_AARCH64 => .arm64,
+        elf.EM_RISCV => .riscv64,
+        else => error.NotX86_64,
+    };
+}
+
 pub fn validateElf(data: []const u8) Error!void {
+    _ = try validateElfInfo(data);
+}
+
+/// Validate a static PIE ELF and return the architecture used by its loader.
+pub fn validateElfInfo(data: []const u8) Error!ElfKind {
+    if (data.len < @sizeOf(elf.Elf32_Ehdr)) return error.NotELF;
+    if (!std.mem.eql(u8, data[0..elf.SELFMAG], elf.ELFMAG)) return error.NotELF;
+    if (data[elf.EI_DATA] != elf.ELFDATA2LSB) return error.ELFDATA2LSB;
+    if (rd16(data, 16) != elf.ET_DYN) return error.NotDYN;
+
+    const kind = try checkElfMachine(data);
+    return switch (kind) {
+        .x86 => if (data[elf.EI_CLASS] == elf.ELFCLASS32)
+            validateElf32(data)
+        else
+            error.InvalidELF,
+        else => if (data[elf.EI_CLASS] == elf.ELFCLASS64)
+            validateElf64(data, kind)
+        else
+            error.NotELFCLASS64,
+    };
+}
+
+fn vaddrToFile32(data: []const u8, phoff: usize, phnum: usize, vaddr: u32, len: u32) ?usize {
+    var i: usize = 0;
+    while (i < phnum) : (i += 1) {
+        const ph = phoff + i * @sizeOf(elf.Elf32_Phdr);
+        if (rd32(data, ph) != elf.PT_LOAD) continue;
+        const offset = rd32(data, ph + 4);
+        const base = rd32(data, ph + 8);
+        const filesz = rd32(data, ph + 16);
+        if (vaddr < base) continue;
+        const delta: u64 = vaddr - base;
+        if (delta > filesz or len > filesz - delta) continue;
+        const file_off: u64 = @as(u64, offset) + delta;
+        if (!u64RangeFits(data.len, file_off, len)) return null;
+        return @intCast(file_off);
+    }
+    return null;
+}
+
+fn loadContains32(data: []const u8, phoff: usize, phnum: usize, vaddr: u32, len: u32) bool {
+    var i: usize = 0;
+    while (i < phnum) : (i += 1) {
+        const ph = phoff + i * @sizeOf(elf.Elf32_Phdr);
+        if (rd32(data, ph) != elf.PT_LOAD) continue;
+        const base = rd32(data, ph + 8);
+        const memsz = rd32(data, ph + 20);
+        if (vaddr < base) continue;
+        const delta: u64 = vaddr - base;
+        if (delta <= memsz and len <= memsz - delta) return true;
+    }
+    return false;
+}
+
+fn validateElf32(data: []const u8) Error!ElfKind {
+    if (data.len < @sizeOf(elf.Elf32_Ehdr)) return error.NotELF;
+    if (rd32(data, 20) != 1 or rd16(data, 40) != @sizeOf(elf.Elf32_Ehdr)) return error.InvalidELF;
+    if (rd16(data, 42) != @sizeOf(elf.Elf32_Phdr)) return error.InvalidELF;
+
+    const phnum = rd16(data, 44);
+    const phoff_u32 = rd32(data, 28);
+    if (phnum == 0 or phnum == 0xFFFF or
+        !u64RangeFits(data.len, phoff_u32, @as(u64, phnum) * @sizeOf(elf.Elf32_Phdr)))
+    {
+        return error.InvalidELF;
+    }
+    const phoff: usize = phoff_u32;
+    const entry = rd32(data, 24);
+
+    var has_load = false;
+    var entry_executable = false;
+    var min_vaddr: u64 = std.math.maxInt(u64);
+    var max_vaddr: u64 = 0;
+    var dynamic_ph: ?usize = null;
+    var i: usize = 0;
+    while (i < phnum) : (i += 1) {
+        const ph = phoff + i * @sizeOf(elf.Elf32_Phdr);
+        const typ = rd32(data, ph);
+        const flags = rd32(data, ph + 24);
+        const offset = rd32(data, ph + 4);
+        const vaddr = rd32(data, ph + 8);
+        const filesz = rd32(data, ph + 16);
+        const memsz = rd32(data, ph + 20);
+        const alignment = rd32(data, ph + 28);
+
+        if (typ == pt_interp or typ == pt_tls) return error.UnsupportedELF;
+        if (typ == elf.PT_DYNAMIC) {
+            if (dynamic_ph != null) return error.InvalidELF;
+            dynamic_ph = ph;
+        }
+        if (typ != elf.PT_LOAD) continue;
+
+        has_load = true;
+        if (filesz > memsz or !u64RangeFits(data.len, offset, filesz)) return error.InvalidELF;
+        if (alignment != 0 and (alignment & (alignment - 1)) != 0) return error.InvalidELF;
+
+        const end: u64 = @as(u64, vaddr) + memsz;
+        if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (end > max_vaddr) max_vaddr = end;
+        if ((flags & elf.PF_X) != 0 and entry >= vaddr and @as(u64, entry) < end) entry_executable = true;
+    }
+    if (!has_load or dynamic_ph == null or !entry_executable or max_vaddr <= min_vaddr) return error.InvalidELF;
+
+    const dynamic = dynamic_ph.?;
+    const dyn_offset = rd32(data, dynamic + 4);
+    const dyn_vaddr = rd32(data, dynamic + 8);
+    const dyn_size = rd32(data, dynamic + 16);
+    if (dyn_size < @sizeOf(elf.Elf32_Dyn) or dyn_size % @sizeOf(elf.Elf32_Dyn) != 0 or
+        !u64RangeFits(data.len, dyn_offset, dyn_size) or !loadContains32(data, phoff, phnum, dyn_vaddr, dyn_size))
+    {
+        return error.InvalidELF;
+    }
+
+    const dyn_off: usize = dyn_offset;
+    var saw_null = false;
+    var rela_ptr: u32 = 0;
+    var rela_size: u32 = 0;
+    var rel_ptr: u32 = 0;
+    var rel_size: u32 = 0;
+    var rel_ent: u32 = 0;
+    var relr_ptr: u32 = 0;
+    var relr_size: u32 = 0;
+    const dyn_count: usize = dyn_size / @sizeOf(elf.Elf32_Dyn);
+    for (0..dyn_count) |dyn_i| {
+        const off = dyn_off + dyn_i * @sizeOf(elf.Elf32_Dyn);
+        const tag: i64 = @as(i32, @bitCast(rd32(data, off)));
+        const value = rd32(data, off + 4);
+        switch (tag) {
+            elf.DT_NULL => {
+                saw_null = true;
+                break;
+            },
+            dt_needed => return error.UnsupportedELF,
+            dt_rela => rela_ptr = value,
+            dt_relasz => rela_size = value,
+            dt_rel => rel_ptr = value,
+            dt_relsz => rel_size = value,
+            dt_relent => rel_ent = value,
+            dt_relr => relr_ptr = value,
+            dt_relrsz => relr_size = value,
+            else => {},
+        }
+    }
+    if (!saw_null) return error.InvalidELF;
+    if (rela_ptr != 0 or rela_size != 0 or relr_ptr != 0 or relr_size != 0 or
+        (rel_ptr == 0) != (rel_size == 0) or
+        (rel_ent != 0 and rel_ent != @sizeOf(elf.Elf32_Rel)) or
+        rel_size % @sizeOf(elf.Elf32_Rel) != 0)
+    {
+        return error.UnsupportedELF;
+    }
+
+    const rel_off = vaddrToFile32(data, phoff, phnum, rel_ptr, rel_size);
+    if (rel_ptr != 0 and rel_off == null) return error.InvalidELF;
+    const rel_count: usize = rel_size / @sizeOf(elf.Elf32_Rel);
+    const image_size = max_vaddr - min_vaddr;
+    for (0..rel_count) |rel_i| {
+        const off = rel_off.? + rel_i * @sizeOf(elf.Elf32_Rel);
+        const relocation_offset = rd32(data, off);
+        const info = rd32(data, off + 4);
+        if ((info & 0xFF) != elf.R_386_RELATIVE) return error.UnsupportedELF;
+        if (relocation_offset < min_vaddr) return error.InvalidELF;
+        const delta = relocation_offset - min_vaddr;
+        if (delta > image_size or @sizeOf(u32) > image_size - delta) return error.InvalidELF;
+    }
+    return .x86;
+}
+
+fn validateElf64(data: []const u8, kind: ElfKind) Error!ElfKind {
     if (data.len < @sizeOf(elf.Elf64_Ehdr)) return error.NotELF;
     if (!std.mem.eql(u8, data[0..elf.SELFMAG], elf.ELFMAG)) return error.NotELF;
     if (data[elf.EI_CLASS] != elf.ELFCLASS64) return error.NotELFCLASS64;
     if (data[elf.EI_DATA] != elf.ELFDATA2LSB) return error.ELFDATA2LSB;
     if (rd16(data, 16) != elf.ET_DYN) return error.NotDYN;
-    if (rd16(data, 18) != elf.EM_X86_64) return error.NotX86_64;
     if (rd32(data, 20) != 1 or rd16(data, 52) != @sizeOf(elf.Elf64_Ehdr)) return error.InvalidELF;
     if (rd16(data, 54) != @sizeOf(elf.Elf64_Phdr)) return error.InvalidELF;
 
@@ -531,9 +712,17 @@ pub fn validateElf(data: []const u8) Error!void {
         const off = rela_off.? + rela_i * @sizeOf(elf.Elf64_Rela);
         const relocation_offset = rd64(data, off);
         const info = rd64(data, off + 8);
-        if (elfRelType(info) != elf.R_X86_64_RELATIVE) return error.UnsupportedELF;
+        const rel_type = elfRelType(info);
+        const relative_type: u32 = switch (kind) {
+            .x86 => elf.R_386_RELATIVE,
+            .x64 => elf.R_X86_64_RELATIVE,
+            .arm64 => elf.R_AARCH64_RELATIVE,
+            .riscv64 => elf.R_RISCV_RELATIVE,
+        };
+        if (rel_type != relative_type) return error.UnsupportedELF;
         if (relocation_offset < min_vaddr) return error.InvalidELF;
         const delta = relocation_offset - min_vaddr;
         if (delta > image_size or @sizeOf(u64) > image_size - delta) return error.InvalidELF;
     }
+    return kind;
 }

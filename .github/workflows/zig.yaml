@@ -22,6 +22,11 @@ jobs:
           python3 --version
           command -v mcs || echo "mcs not installed; .NET blob cases will SKIP"
 
+      - name: Install QEMU user-mode
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+
       - name: Build
         run: zig build
 
@@ -100,6 +105,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "debug"), (Join-Path $stage "sc") | Out-Null
 
           Copy-Item "zig-out/bin/zigdonut" $stage
+          Copy-Item "zig-out/bin/zigdonut-32" $stage
+          Copy-Item "zig-out/bin/zigdonut-arm64" $stage
+          Copy-Item "zig-out/bin/zigdonut-riscv64" $stage
           Copy-Item "zig-out/bin/zigdonut.exe" $stage
           Copy-Item "zig-out/bin/zigdonut-arm64.exe" $stage
 
@@ -107,7 +115,9 @@ jobs:
             "pedebug32.exe", "pedebug64.exe",
             "pedebugarm64.exe",
             "dotnetdebug32.exe", "dotnetdebug64.exe",
-            "elfdebug", "elfscloader", "test_elf",
+            "elfdebug", "elfdebug-x86", "elfdebug-arm64", "elfdebug-riscv64",
+            "elfscloader", "elfscloader-x86", "elfscloader-arm64", "elfscloader-riscv64",
+            "test_elf", "test_elf-x86", "test_elf-arm64", "test_elf-riscv64",
             "runner32.exe", "runner64.exe", "runnerarm64.exe"
           )
           foreach ($name in $debug) {

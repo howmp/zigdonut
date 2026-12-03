@@ -12,7 +12,12 @@ int main(int argc, char **argv, char **envp) {
     while (*envp) envp++;
     envp++; // skip NULL
 
-    Elf64_auxv_t *auxv = (Elf64_auxv_t *)envp;
+#if UINTPTR_MAX == UINT32_MAX
+    typedef Elf32_auxv_t auxv_t;
+#else
+    typedef Elf64_auxv_t auxv_t;
+#endif
+    auxv_t *auxv = (auxv_t *)envp;
     for (; auxv->a_type != AT_NULL; auxv++) {
         const char *name = "UNKNOWN";
         switch (auxv->a_type) {

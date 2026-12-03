@@ -7,7 +7,7 @@
 //!   --raw-out <path>          write the decompressed payload
 //!   --loader-file <path>      require the embedded loader to match this file
 //!   --expect-kind pe|elf
-//!   --expect-arch x86|x64|arm64
+//!   --expect-arch x86|x64|arm64|riscv64
 //!   --expect-wipe 0|1
 //!   --expect-type 1|2
 //!   --expect-runtime <s>
@@ -48,7 +48,7 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
 fn usage() noreturn {
     std.debug.print(
         \\usage: inspect_sc <file.sc> [--raw-out <path>] [--loader-file <path>]
-        \\       [--expect-kind pe|elf] [--expect-arch x86|x64|arm64] [--expect-wipe 0|1] [--expect-type 1|2]
+        \\       [--expect-kind pe|elf] [--expect-arch x86|x64|arm64|riscv64] [--expect-wipe 0|1] [--expect-type 1|2]
         \\       [--expect-runtime <s>] [--expect-domain <s>] [--expect-class <s>]
         \\       [--expect-method <s>] [--expect-args-len <n>] [--expect-asm-len <n>]
         \\
@@ -87,6 +87,8 @@ fn parseArgs() Options {
                 opts.expect_arch = .x64;
             } else if (std.mem.eql(u8, v, "arm64")) {
                 opts.expect_arch = .arm64;
+            } else if (std.mem.eql(u8, v, "riscv64")) {
+                opts.expect_arch = .riscv64;
             } else usage();
         } else if (std.mem.eql(u8, a, "--expect-wipe")) {
             const v = needValue(args, &i);

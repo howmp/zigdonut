@@ -145,13 +145,21 @@ run_case() {
 # PE x86 / x64 (no CLR involved)
 # ---------------------------------------------------------------------------
 
+pe32_fixture="$out/test_pe_x86.exe"
+pe64_fixture="$out/test_pe_x64.exe"
+zig cc -target x86-windows-gnu -O2 -o "$pe32_fixture" testdata/pe/test_pe.c \
+    >"$out/logs/build-pe32.log" 2>&1 || fail "compile pe32 TLS fixture"
+zig cc -target x86_64-windows-gnu -O2 -o "$pe64_fixture" testdata/pe/test_pe.c \
+    >"$out/logs/build-pe64.log" 2>&1 || fail "compile pe64 TLS fixture"
+echo "PASS: compile-pe-tls-fixtures"
+
 sc="$out/pe32.sc"
-"$gen" -w testdata/rusthello32.exe "$sc" >"$out/logs/gen-pe32.log" 2>&1 || fail "generate pe32"
-run_case "pe32" "$sc" runner32.exe 0 "Hello, world!" 0
+"$gen" -w "$pe32_fixture" "$sc" >"$out/logs/gen-pe32.log" 2>&1 || fail "generate pe32"
+run_case "pe32-tls" "$sc" runner32.exe 0 "test pe tls=8" 0
 
 sc="$out/pe64.sc"
-"$gen" -w testdata/rusthello64.exe "$sc" >"$out/logs/gen-pe64.log" 2>&1 || fail "generate pe64"
-run_case "pe64" "$sc" runner64.exe 0 "Hello, world!" 0
+"$gen" -w "$pe64_fixture" "$sc" >"$out/logs/gen-pe64.log" 2>&1 || fail "generate pe64"
+run_case "pe64-tls" "$sc" runner64.exe 0 "test pe tls=8" 0
 
 # ---------------------------------------------------------------------------
 # .NET cases

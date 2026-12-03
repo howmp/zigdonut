@@ -55,3 +55,20 @@ test "ELF64 structures have stable layout" {
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(elf.Elf64_Phdr, "p_filesz"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(elf.Elf64_Phdr, "p_memsz"));
 }
+
+test "ELF32 structures have stable layout" {
+    try std.testing.expectEqual(@as(usize, 52), @sizeOf(elf.Elf32_Ehdr));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(elf.Elf32_Phdr));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(elf.Elf32_Dyn));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(elf.Elf32_Rel));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(elf.Elf32_Sym));
+
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(elf.Elf32_Ehdr, "e_entry"));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(elf.Elf32_Ehdr, "e_phoff"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(elf.Elf32_Ehdr, "e_ehsize"));
+    try std.testing.expectEqual(@as(usize, 44), @offsetOf(elf.Elf32_Ehdr, "e_phnum"));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(elf.Elf32_Phdr, "p_offset"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(elf.Elf32_Phdr, "p_vaddr"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(elf.Elf32_Phdr, "p_filesz"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(elf.Elf32_Phdr, "p_flags"));
+}

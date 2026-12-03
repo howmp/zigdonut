@@ -129,6 +129,16 @@ test "encodedLen matches encode for common sizes" {
         defer allocator.free(payload_copy);
         const elf_sc = try env.encode(elf_buf, .elf, n, payload_copy, &key, false, &loader, .x64);
         try std.testing.expectEqual(elf_total, elf_sc.len);
+
+        inline for (.{ env.Arch.x86, env.Arch.arm64, env.Arch.riscv64 }) |arch| {
+            const total = env.encodedLen(.elf, n, loader.len, arch);
+            const buf = try allocator.alloc(u8, total);
+            defer allocator.free(buf);
+            const copy = try allocator.dupe(u8, payload);
+            defer allocator.free(copy);
+            const sc = try env.encode(buf, .elf, n, copy, &key, false, &loader, arch);
+            try std.testing.expectEqual(total, sc.len);
+        }
     }
 }
 
@@ -195,4 +205,83 @@ test "ARM64 PE envelope uses adr/branch stub and aligned loader" {
     try std.testing.expectEqual(payload.len, parsed.packlen);
     try std.testing.expectEqual(@as(?u8, 1), parsed.wipe);
     try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
+}
+
+test "i386 ELF envelope uses pop eax and cdecl stack layout" {
+    const payload = [_]u8{ 7, 8, 9 };
+    const loader = [_]u8{ 0x55, 0x89, 0xE5 };
+    const sc = try encodeCase(.elf, .x86, false, 0x7000, &payload, &loader);
+    defer allocator.free(sc);
+
+    try std.testing.expectEqual(@as(usize, 141 + payload.len + 1 + loader.len), sc.len);
+    try std.testing.expectEqual(@as(u8, 0xE8), sc[0]);
+    try std.testing.expectEqual(@as(u32, 136 + payload.len), rd32(sc, 1));
+    try std.testing.expectEqual(@as(u8, wire.pop_elf_x86), sc[141 + payload.len]);
+    try std.testing.expectEqualSlices(u8, &loader, sc[142 + payload.len ..]);
+
+    const parsed = try env.parse(sc);
+    try std.testing.expectEqual(env.Kind.elf, parsed.kind);
+    try std.testing.expectEqual(env.Arch.x86, parsed.arch);
+    try std.testing.expectEqual(@as(?u8, null), parsed.wipe);
+    try std.testing.expectEqual(@as(usize, 1), parsed.trailer_len);
+    try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
+}
+
+test "ARM64 ELF envelope passes info in x4" {
+    const payload = [_]u8{ 1, 2, 3, 4, 5 };
+    const loader = [_]u8{ 0x41, 0x42, 0x43 };
+    const sc = try encodeCase(.elf, .arm64, false, 0x5000, &payload, &loader);
+    defer allocator.free(sc);
+
+    const header_len = wire.elf_header_len_for(.arm64);
+    const loader_off = wire.elf_loader_offset(.arm64, payload.len);
+    try std.testing.expectEqual(@as(usize, 152), loader_off);
+    try std.testing.expectEqual(@as(u32, wire.arm64_adr_x4_info), rd32(sc, 0));
+    const branch = rd32(sc, 4);
+    try std.testing.expectEqual(@as(u32, wire.arm64_branch_opcode), branch & 0xFC00_0000);
+    try std.testing.expectEqual(loader_off, 4 + @as(usize, branch & 0x03FF_FFFF) * 4);
+    try std.testing.expectEqual(@as(u32, payload.len), rd32(sc, wire.arm64_info_off + wire.packlen_off));
+    try std.testing.expectEqualSlices(u8, &loader, sc[loader_off..]);
+
+    const parsed = try env.parse(sc);
+    try std.testing.expectEqual(env.Kind.elf, parsed.kind);
+    try std.testing.expectEqual(env.Arch.arm64, parsed.arch);
+    try std.testing.expectEqual(@as(?u8, null), parsed.wipe);
+    try std.testing.expectEqual(header_len, parsed.header_len);
+    try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
+}
+
+test "RISC-V ELF envelope preserves arguments and jumps to loader" {
+    const payload = [_]u8{ 1, 2, 3, 4, 5 };
+    const loader = [_]u8{ 0x13, 0x37, 0x57 };
+    const sc = try encodeCase(.elf, .riscv64, false, 0x6000, &payload, &loader);
+    defer allocator.free(sc);
+
+    const header_len = wire.elf_header_len_for(.riscv64);
+    const loader_off = wire.elf_loader_offset(.riscv64, payload.len);
+    try std.testing.expectEqual(@as(usize, 160), loader_off);
+    try std.testing.expectEqual(@as(u32, wire.riscv_auipc_a4_0), rd32(sc, 0));
+    try std.testing.expectEqual(@as(u32, wire.riscv_addi_a4_a4_16), rd32(sc, 4));
+    const auipc = rd32(sc, 8);
+    const jalr = rd32(sc, 12);
+    const hi = @as(i32, @bitCast(auipc & 0xFFFFF000));
+    const lo = @as(i32, @bitCast(jalr & 0xFFFFF000)) >> 20;
+    try std.testing.expectEqual(@as(i64, @intCast(loader_off)), @as(i64, 8) + hi + lo);
+    try std.testing.expectEqualSlices(u8, &loader, sc[loader_off..]);
+
+    const parsed = try env.parse(sc);
+    try std.testing.expectEqual(env.Kind.elf, parsed.kind);
+    try std.testing.expectEqual(env.Arch.riscv64, parsed.arch);
+    try std.testing.expectEqual(@as(?u8, null), parsed.wipe);
+    try std.testing.expectEqual(header_len, parsed.header_len);
+    try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
+}
+
+test "unsupported kind and architecture combinations are rejected" {
+    var key = makeKey(0);
+    var payload = [_]u8{1};
+    var loader = [_]u8{2};
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectError(error.UnsupportedArch, env.encode(&buf, .pe, 1, &payload, &key, false, &loader, .riscv64));
+    try std.testing.expect(env.supports(.elf, .x86));
 }

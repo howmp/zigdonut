@@ -9,19 +9,28 @@ comptime {
 
 const ArchSpec = struct {
     cpu: std.Target.Cpu.Arch,
-    /// Project-wide arch name: "x86" / "x86_64" / "aarch64".
+    /// Project-wide arch name: "x86" / "x86_64" / "aarch64" / "riscv64".
     name: []const u8,
-    /// Artifact name suffix: "32" / "64" / "arm64".
+    /// Artifact name suffix: "32" / "64" / "arm64" / "riscv64".
     bits: []const u8,
+    /// Shellcode artifact architecture: "x86" / "x64" / "arm64" / "riscv64".
+    sc_arch: []const u8,
 };
 
 const windows_arches = [_]ArchSpec{
-    .{ .cpu = .x86, .name = "x86", .bits = "32" },
-    .{ .cpu = .x86_64, .name = "x86_64", .bits = "64" },
+    .{ .cpu = .x86, .name = "x86", .bits = "32", .sc_arch = "x86" },
+    .{ .cpu = .x86_64, .name = "x86_64", .bits = "64", .sc_arch = "x64" },
 };
 
 const windows_loader_arches = windows_arches ++ [_]ArchSpec{
-    .{ .cpu = .aarch64, .name = "aarch64", .bits = "arm64" },
+    .{ .cpu = .aarch64, .name = "aarch64", .bits = "arm64", .sc_arch = "arm64" },
+};
+
+const linux_elf_arches = [_]ArchSpec{
+    .{ .cpu = .x86, .name = "x86", .bits = "32", .sc_arch = "x86" },
+    .{ .cpu = .x86_64, .name = "x86_64", .bits = "64", .sc_arch = "x64" },
+    .{ .cpu = .aarch64, .name = "aarch64", .bits = "arm64", .sc_arch = "arm64" },
+    .{ .cpu = .riscv64, .name = "riscv64", .bits = "riscv64", .sc_arch = "riscv64" },
 };
 
 pub fn build(b: *std.Build) void {
@@ -32,65 +41,53 @@ pub fn build(b: *std.Build) void {
         addDebugExe(b, b.fmt("dotnetdebug{s}", .{a.bits}), "src/debug/dotnetdebug.zig", "dotnetloader", "src/dotnetloader.zig", target);
     }
     addDebugExe(b, "pedebugarm64", "src/debug/pedebug.zig", "peloader", "src/peloader.zig", resolveTarget(b, .aarch64, .windows, .gnu));
-    addDebugExe(b, "elfdebug", "src/debug/elfdebug.zig", "elfloader", "src/elfloader.zig", resolveTarget(b, .x86_64, .linux, .musl));
+    for (linux_elf_arches) |a| {
+        addDebugExe(b, elfArtifactName(b, "elfdebug", a), "src/debug/elfdebug.zig", "elfloader", "src/elfloader.zig", resolveTarget(b, a.cpu, .linux, .musl));
+    }
 
     // peloaders for gen shellcode
     const peloaders_step = b.step("peloaders", "Build and ReleaseSmall peloaders dll and shellcode");
     for (windows_loader_arches) |a| {
-        addShellcodeLoader(b, peloaders_step, b.fmt("peloader-{s}", .{a.name}), "src/peloader.zig", b.fmt("src/bin/peloader{s}.sc", .{a.bits}), resolveWindowsTarget(b, a));
+        addShellcodeLoader(b, peloaders_step, b.fmt("peloader-{s}", .{a.name}), "src/peloader.zig", b.fmt("src/bin/peloader_{s}.sc", .{a.sc_arch}), resolveWindowsTarget(b, a));
     }
 
     // dotnetloaders for gen shellcode
     const dotnetloaders_step = b.step("dotnetloaders", "Build and ReleaseSmall dotnetloaders dll and shellcode");
     for (windows_loader_arches) |a| {
-        addShellcodeLoader(b, dotnetloaders_step, b.fmt("dotnetloader-{s}", .{a.name}), "src/dotnetloader.zig", b.fmt("src/bin/dotnetloader{s}.sc", .{a.bits}), resolveWindowsTarget(b, a));
+        addShellcodeLoader(b, dotnetloaders_step, b.fmt("dotnetloader-{s}", .{a.name}), "src/dotnetloader.zig", b.fmt("src/bin/dotnetloader_{s}.sc", .{a.sc_arch}), resolveWindowsTarget(b, a));
     }
 
-    // elfloaders for gen shellcode (x86_64-linux only)
+    // ELF loaders for generated shellcode.
     const elfloaders_step = b.step("elfloaders", "Build and ReleaseSmall elfloaders so and shellcode");
-    {
-        const target = resolveTarget(b, .x86_64, .linux, .musl);
-        const so = b.addSharedLibrary(.{
-            .name = "elfloader-x86_64",
-            .root_source_file = b.path("src/elfloader.zig"),
-            .target = target,
-            .optimize = .ReleaseSmall,
-        });
-        so.root_module.single_threaded = true;
-        addWire(b, &so.root_module);
-        const install = b.addInstallArtifact(so, .{});
-        const c = GenElfShellCode.create(b, install);
-        elfloaders_step.dependOn(&c.step);
+    for (linux_elf_arches) |a| {
+        addElfShellcodeLoader(b, elfloaders_step, a);
     }
-    // elfscloader for debug (x86_64-linux only)
-    {
-        const target = resolveTarget(b, .x86_64, .linux, .musl);
+    // Standalone shellcode loaders and fixtures for each Linux architecture.
+    for (linux_elf_arches) |a| {
+        const target = resolveTarget(b, a.cpu, .linux, .musl);
         const exe = b.addExecutable(.{
-            .name = "elfscloader",
+            .name = elfArtifactName(b, "elfscloader", a),
             .target = target,
             .optimize = .ReleaseSmall,
         });
         exe.addCSourceFile(.{ .file = b.path("src/debug/elfscloader.c"), .flags = &.{} });
         exe.linkLibC();
         b.installArtifact(exe);
-    }
-    // test_elf for debug (x86_64-linux only)
-    {
-        const target = resolveTarget(b, .x86_64, .linux, .musl);
-        const exe = b.addExecutable(.{
-            .name = "test_elf",
+
+        const fixture = b.addExecutable(.{
+            .name = elfArtifactName(b, "test_elf", a),
             .target = target,
             .optimize = .ReleaseSmall,
         });
-        exe.pie = true;
-        exe.addCSourceFile(.{ .file = b.path("testdata/elf/test_elf.c"), .flags = &.{
+        fixture.pie = true;
+        fixture.addCSourceFile(.{ .file = b.path("testdata/elf/test_elf.c"), .flags = &.{
             "-Wall",
             "-Wextra",
             "-O2",
             "-std=c99",
         } });
-        exe.linkLibC();
-        b.installArtifact(exe);
+        fixture.linkLibC();
+        b.installArtifact(fixture);
     }
     // zigdonut for x86-windows-gnu
     {
@@ -103,19 +100,20 @@ pub fn build(b: *std.Build) void {
         gen.root_module.unwind_tables = false;
         addWire(b, &gen.root_module);
         addApultra(gen);
-        // Both generators embed every PE/.NET loader plus the ELF loader.
+        // Every generator embeds the PE/.NET loaders and all ELF loaders.
         gen.step.dependOn(peloaders_step);
         gen.step.dependOn(elfloaders_step);
         gen.step.dependOn(dotnetloaders_step);
         b.installArtifact(gen);
     }
 
-    // zigdonut for x86_64-linux-musl
-    {
+    // zigdonut generators for Linux musl. The x86_64 binary keeps the
+    // historical `zigdonut` name; other hosts get an architecture suffix.
+    for (linux_elf_arches) |a| {
         const gen = b.addExecutable(.{
-            .name = "zigdonut",
+            .name = linuxGeneratorName(b, a),
             .root_source_file = b.path("src/generator.zig"),
-            .target = resolveTarget(b, .x86_64, .linux, .musl),
+            .target = resolveTarget(b, a.cpu, .linux, .musl),
             .optimize = .ReleaseSmall,
         });
         gen.root_module.unwind_tables = false;
@@ -191,12 +189,12 @@ pub fn build(b: *std.Build) void {
     const check_run = b.addRunArtifact(check_shellcode);
     check_run.step.dependOn(b.getInstallStep());
     inline for ([_][2][]const u8{
-        .{ "dotnetloader-x86.dll", "src/bin/dotnetloader32.sc" },
-        .{ "dotnetloader-x86_64.dll", "src/bin/dotnetloader64.sc" },
-        .{ "dotnetloader-aarch64.dll", "src/bin/dotnetloaderarm64.sc" },
-        .{ "peloader-x86.dll", "src/bin/peloader32.sc" },
-        .{ "peloader-x86_64.dll", "src/bin/peloader64.sc" },
-        .{ "peloader-aarch64.dll", "src/bin/peloaderarm64.sc" },
+        .{ "dotnetloader-x86.dll", "src/bin/dotnetloader_x86.sc" },
+        .{ "dotnetloader-x86_64.dll", "src/bin/dotnetloader_x64.sc" },
+        .{ "dotnetloader-aarch64.dll", "src/bin/dotnetloader_arm64.sc" },
+        .{ "peloader-x86.dll", "src/bin/peloader_x86.sc" },
+        .{ "peloader-x86_64.dll", "src/bin/peloader_x64.sc" },
+        .{ "peloader-aarch64.dll", "src/bin/peloader_arm64.sc" },
     }) |pair| {
         check_run.addArg(b.getInstallPath(.bin, pair[0]));
         check_run.addArg(b.pathFromRoot(pair[1]));
@@ -219,10 +217,10 @@ pub fn build(b: *std.Build) void {
         const gen_run = b.addSystemCommand(&.{"bash"});
         gen_run.addArg(b.pathFromRoot("test/scripts/run_linux.sh"));
         gen_run.addArg("gen");
-        gen_run.addArg(b.getInstallPath(.bin, "zigdonut"));
+        gen_run.addArg(b.getInstallPath(.bin, hostLinuxGeneratorName(b)));
         gen_run.addArtifactArg(inspect_sc);
-        gen_run.addArg(b.getInstallPath(.bin, "elfscloader"));
-        gen_run.addArg(b.getInstallPath(.bin, "test_elf"));
+        gen_run.addArg(b.getInstallPath(.bin, hostLinuxElfArtifactName(b, "elfscloader")));
+        gen_run.addArg(b.getInstallPath(.bin, hostLinuxElfArtifactName(b, "test_elf")));
         gen_run.addArg(b.pathFromRoot("."));
         gen_run.addArg(b.pathFromRoot("zig-cache/test/gen"));
         gen_run.step.dependOn(b.getInstallStep());
@@ -231,10 +229,10 @@ pub fn build(b: *std.Build) void {
         const elf_run = b.addSystemCommand(&.{"bash"});
         elf_run.addArg(b.pathFromRoot("test/scripts/run_linux.sh"));
         elf_run.addArg("elf");
-        elf_run.addArg(b.getInstallPath(.bin, "zigdonut"));
+        elf_run.addArg(b.getInstallPath(.bin, hostLinuxGeneratorName(b)));
         elf_run.addArtifactArg(inspect_sc);
-        elf_run.addArg(b.getInstallPath(.bin, "elfscloader"));
-        elf_run.addArg(b.getInstallPath(.bin, "test_elf"));
+        elf_run.addArg(b.getInstallPath(.bin, hostLinuxElfArtifactName(b, "elfscloader")));
+        elf_run.addArg(b.getInstallPath(.bin, hostLinuxElfArtifactName(b, "test_elf")));
         elf_run.addArg(b.pathFromRoot("."));
         elf_run.addArg(b.pathFromRoot("zig-cache/test/elf"));
         elf_run.step.dependOn(b.getInstallStep());
@@ -330,6 +328,63 @@ fn resolveTarget(
 fn resolveWindowsTarget(b: *std.Build, arch: ArchSpec) std.Build.ResolvedTarget {
     const abi: std.Target.Abi = if (arch.cpu == .aarch64) .gnu else .msvc;
     return resolveTarget(b, arch.cpu, .windows, abi);
+}
+
+fn elfArtifactName(b: *std.Build, prefix: []const u8, arch: ArchSpec) []const u8 {
+    return if (arch.cpu == .x86_64) prefix else b.fmt("{s}-{s}", .{ prefix, arch.sc_arch });
+}
+
+fn linuxGeneratorName(b: *std.Build, arch: ArchSpec) []const u8 {
+    return if (arch.cpu == .x86_64) "zigdonut" else b.fmt("zigdonut-{s}", .{arch.bits});
+}
+
+fn hostLinuxGeneratorName(b: *std.Build) []const u8 {
+    return switch (b.host.result.cpu.arch) {
+        .x86 => "zigdonut-32",
+        .aarch64 => "zigdonut-arm64",
+        .riscv64 => "zigdonut-riscv64",
+        else => "zigdonut",
+    };
+}
+
+fn hostLinuxElfArtifactName(b: *std.Build, prefix: []const u8) []const u8 {
+    return switch (b.host.result.cpu.arch) {
+        .x86 => b.fmt("{s}-x86", .{prefix}),
+        .aarch64 => b.fmt("{s}-arm64", .{prefix}),
+        .riscv64 => b.fmt("{s}-riscv64", .{prefix}),
+        else => prefix,
+    };
+}
+
+fn elfShellcodePath(arch: ArchSpec) []const u8 {
+    return switch (arch.cpu) {
+        .x86 => "src/bin/elfloader_x86.sc",
+        .x86_64 => "src/bin/elfloader_x64.sc",
+        .aarch64 => "src/bin/elfloader_arm64.sc",
+        .riscv64 => "src/bin/elfloader_riscv64.sc",
+        else => unreachable,
+    };
+}
+
+/// Build an ELF loader shared object, then carve `go..goEnd` into its `.sc`.
+fn addElfShellcodeLoader(b: *std.Build, step: *std.Build.Step, arch: ArchSpec) void {
+    const target = resolveTarget(b, arch.cpu, .linux, .musl);
+    const so = b.addSharedLibrary(.{
+        .name = b.fmt("elfloader-{s}", .{arch.name}),
+        .root_source_file = b.path("src/elfloader.zig"),
+        .target = target,
+        // ReleaseSmall enables LLVM's machine outliner, which can place shared
+        // snippets outside the carved go..goEnd range. ReleaseFast keeps every
+        // helper inside the shellcode at a modest size cost.
+        .optimize = .ReleaseFast,
+    });
+    so.root_module.single_threaded = true;
+    so.root_module.unwind_tables = false;
+    so.root_module.strip = true;
+    addWire(b, &so.root_module);
+    const install = b.addInstallArtifact(so, .{});
+    const carve_step = GenElfShellCode.create(b, install, elfShellcodePath(arch));
+    step.dependOn(&carve_step.step);
 }
 
 /// Windows debug harness: links a loader source module directly.
@@ -490,7 +545,6 @@ fn genElfShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror
     _ = prog_node;
     const c: *GenElfShellCode = @fieldParentPtr("step", step);
     const allocator = step.owner.allocator;
-    const shellcodePath = "src/bin/elfloader64.sc";
 
     const inst_path = c.install.artifact.getEmittedBin().getPath2(step.owner, step);
     const inst = std.fs.cwd().readFileAllocOptions(allocator, inst_path, 1024 * 64, null, 16, null) catch |err| {
@@ -499,8 +553,8 @@ fn genElfShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror
     const shellcode = carve.extractElf(inst) catch |err| {
         return step.fail("carve {s}: {s}", .{ inst_path, @errorName(err) });
     };
-    std.fs.cwd().writeFile(.{ .sub_path = shellcodePath, .data = shellcode }) catch |err| {
-        return step.fail("write {s}: {s}", .{ shellcodePath, @errorName(err) });
+    std.fs.cwd().writeFile(.{ .sub_path = c.sc_path, .data = shellcode }) catch |err| {
+        return step.fail("write {s}: {s}", .{ c.sc_path, @errorName(err) });
     };
 }
 
@@ -508,7 +562,8 @@ fn genElfShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror
 const GenElfShellCode = struct {
     step: std.Build.Step,
     install: *std.Build.Step.InstallArtifact,
-    fn create(owner: *std.Build, install: *std.Build.Step.InstallArtifact) *GenElfShellCode {
+    sc_path: []const u8,
+    fn create(owner: *std.Build, install: *std.Build.Step.InstallArtifact, sc_path: []const u8) *GenElfShellCode {
         const self = owner.allocator.create(GenElfShellCode) catch unreachable;
 
         self.* = .{
@@ -519,6 +574,7 @@ const GenElfShellCode = struct {
                 .makeFn = genElfShellCode,
             }),
             .install = install,
+            .sc_path = sc_path,
         };
         self.step.dependOn(&install.step);
         return self;

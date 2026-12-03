@@ -70,7 +70,7 @@ test/
 - `args_test.zig`：生成器 CLI 默认值、选项、缺值、未知选项、位置参数。
 - `dotnetblob_test.zig`：blob 写/解析往返、args 0/8100/8101、名称 255/256、
   截断、超长 assembly 长度、错误 magic/version/type、runtime 候选顺序。
-- `envelope_test.zig`：PE x86/x64/ARM64、ELF 信封偏移、wipe、loader 尾部、
+- `envelope_test.zig`：PE x86/x64/ARM64、Linux x86/x64/ARM64/RISC-V 64 信封偏移、wipe、loader 尾部、
   损坏信封错误。
 - `netpe_test.zig`：合成 PE32/PE32+、COM/BSJB、RVA 在 headers/越界、
   mixed-mode、坏头、runtime 截断。
@@ -94,10 +94,13 @@ Linux 上还会调用 `objdump -d`，检查 `[go, goEnd)` 内的 RIP-relative
 
 Linux（`run_linux.sh`）：
 
-- PE64/PE32/`-w` → `peloader32/64.sc`，解包后与输入逐字节一致；
-- Zig 交叉编译 ARM64 PE/.NET → `peloaderarm64.sc` / `dotnetloaderarm64.sc`，生成并检查 ARM64 envelope；
+- PE64/PE32/`-w` → `peloader_x64.sc` / `peloader_x86.sc`，解包后与输入逐字节一致；
+- Zig 交叉编译 ARM64 PE/.NET → `peloader_arm64.sc` / `dotnetloader_arm64.sc`，生成并检查 ARM64 envelope；
 - PE/ELF 生成阶段结构校验，以及不可压缩输入拒绝；
-- `test_elf` → `elfloader64.sc`，并覆盖 600 个参数；
+- `test_elf` → `elfloader_x64.sc`，并覆盖 600 个参数；
+- `test_elf-x86` / `test_elf-arm64` / `test_elf-riscv64` → 对应 loader；
+  安装 QEMU user-mode 时用 `qemu-i386` / `qemu-aarch64` / `qemu-riscv64`
+  执行并校验 auxv/参数；
 - CLI 错误路径：缺文件 2、随机文件/ET_EXEC/ mixed-mode 3、8101 参数 1；
 - .NET EXE/DLL/blob 字段、`-a x86`、`-p`、`-r`、`-d`、名称边界；
 - `elfscloader` 执行后断言 `argc`/`argv`/`cwd=/tmp`/`AT_PAGESZ`/`AT_NULL`，
@@ -105,7 +108,7 @@ Linux（`run_linux.sh`）：
 
 Windows（`run_windows.ps1`）：
 
-- PE x86/x64 正常退出并输出 `Hello, world!`；
+- 用 `test_pe.c` 分别交叉编译 x86/x64 静态 TLS fixture，正常退出并输出 `test pe tls=8`；
 - .NET EXE x86/x64（带参、无参 Main、宿主命令行）；
 - .NET DLL（默认域、命名域、x86/x64）；
 - v4 runtime、错误 class/method（返回 7）、8000 字节参数成功、8101 生成失败；
@@ -115,7 +118,7 @@ Windows（`run_windows.ps1`）：
 
 Windows 7（`run_win7.sh`，经 `winremote` 远程执行）：
 
-- 覆盖 PE x86/x64、.NET EXE x86/x64、.NET DLL、无参 Main、宿主命令行、
+- 覆盖 `test_pe.c` PE x86/x64 TLS、.NET EXE x86/x64、.NET DLL、无参 Main、宿主命令行、
   错误 class/method、8000 字节参数和 10 次重复执行；
 - 默认 runtime 选择与 v2 回退（v2 用例默认必跑）；
 - v4/v2 共存的机器会自动建一个只含 `v2.0.50727` 的临时 junction
@@ -125,7 +128,7 @@ Windows 7（`run_win7.sh`，经 `winremote` 远程执行）：
 
 Windows ARM64（`run_windows_arm64.ps1`，GitHub `windows-11-arm` runner）：
 
-- 原生 ARM64 编译静态 TLS fixture；
+- 原生 ARM64 编译 `test_pe.c` 静态 TLS fixture；
 - 用 `zigdonut-arm64.exe` 生成 ARM64 shellcode；
 - 用 `runnerarm64.exe` 执行，并断言 TLS 初值和重定位后的运行结果。
 
@@ -137,6 +140,8 @@ Windows ARM64（`run_windows_arm64.ps1`，GitHub `windows-11-arm` runner）：
 - 没有 `WINREMOTE_URL` 或服务不可达：`run_win7.sh` 打印 `SKIP` 并退出 0。
 - Win7 远端没有 `v2.0.50727`：v2 用例 `FAIL`，不会误报 `PASS`。
 - 非 Linux host：`test-gen`/`test-elf` 打印 `SKIP`；它们不在 `test` 的依赖里。
+- 缺少 `qemu-i386`、`qemu-aarch64` 或 `qemu-riscv64`：对应跨架构执行用例打印 `SKIP`，
+  但生成和信封检查仍会运行。
 - 非 Windows host：`test-win` 打印 `SKIP`。
 
 ## 增加测试

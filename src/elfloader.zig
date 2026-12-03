@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const depack = @import("depack.zig");
 const elf = @import("elf.zig");
 const wire = @import("wire");
@@ -18,6 +19,29 @@ inline fn mmapFlags(comptime fixed: bool) usize {
 }
 
 inline fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, offset: usize) usize {
+    if (comptime builtin.cpu.arch == .x86) {
+        // i386 mmap2 takes its page offset in ebp. The generic syscall6 helper
+        // can obscure that sixth argument inside carved code, so keep this
+        // six-argument path explicit. Every loader call uses offset zero.
+        if (offset != 0) unreachable;
+        return asm volatile (
+            \\push %%ebp
+            \\xor %%ebp, %%ebp
+            \\int $0x80
+            \\pop %%ebp
+            : [ret] "={eax}" (-> usize),
+            : [number] "{eax}" (@intFromEnum(linux.SYS.mmap2)),
+              [addr] "{ebx}" (addr),
+              [len] "{ecx}" (len),
+              [prot] "{edx}" (prot),
+              [flags] "{esi}" (flags),
+              [fd] "{edi}" (fd),
+            : "memory"
+        );
+    }
+    if (comptime @hasField(linux.SYS, "mmap2")) {
+        return linux.syscall6(.mmap2, addr, len, prot, flags, fd, offset / linux.MMAP2_UNIT);
+    }
     return linux.syscall6(.mmap, addr, len, prot, flags, fd, offset);
 }
 
@@ -31,7 +55,9 @@ inline fn sys_exit(code: usize) noreturn {
 }
 
 inline fn sys_fork() usize {
-    return linux.syscall0(.fork);
+    // arm64 and riscv64 do not expose the legacy fork syscall.
+    if (comptime @hasField(linux.SYS, "fork")) return linux.syscall0(.fork);
+    return linux.syscall2(.clone, linux.SIG.CHLD, 0);
 }
 
 inline fn sys_wait4(pid: usize, wstatus: usize, options: usize, rusage: usize) usize {
@@ -43,11 +69,17 @@ inline fn sys_setsid() usize {
 }
 
 inline fn sys_open(path: [*:0]const u8, flags: usize, mode: usize) usize {
-    return linux.syscall3(.open, @intFromPtr(path), flags, mode);
+    if (comptime @hasField(linux.SYS, "open")) {
+        return linux.syscall3(.open, @intFromPtr(path), flags, mode);
+    }
+    return linux.syscall4(.openat, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(path), flags, mode);
 }
 
 inline fn sys_dup2(oldfd: usize, newfd: usize) usize {
-    return linux.syscall2(.dup2, oldfd, newfd);
+    if (comptime @hasField(linux.SYS, "dup2")) {
+        return linux.syscall2(.dup2, oldfd, newfd);
+    }
+    return linux.syscall3(.dup3, oldfd, newfd, 0);
 }
 
 inline fn sys_close(fd: usize) usize {
@@ -62,8 +94,8 @@ inline fn sys_chdir(path: [*:0]const u8) usize {
 // Helper functions
 // ============================================================
 
-inline fn ELF64_R_TYPE(info: u64) u32 {
-    return @truncate(info);
+inline fn elfRelType(info: u64) u32 {
+    return if (comptime builtin.cpu.arch == .x86) @as(u32, @truncate(info)) & 0xFF else @truncate(info);
 }
 
 inline fn syscallFailed(rc: usize) bool {
@@ -81,7 +113,9 @@ inline fn buildStack(
     envp: [*c][*c]u8,
     phdr_addr: usize,
     phdr_num: usize,
+    phdr_ent_size: usize,
     e_entry: usize,
+    pagesize: usize,
 ) usize {
     // Count environment variables
     var envc: usize = 0;
@@ -117,7 +151,9 @@ inline fn buildStack(
 
     // Align the frame start to 16 bytes.
     const frame_start = (alloc_ptr + 15) & ~@as(usize, 15);
-    var random_data: [*c]u8 = @ptrFromInt(frame_start + frame_size);
+    // Volatile writes keep LLVM from materializing the constructed stack (or
+    // its random seed) as rodata references outside the carved go..goEnd range.
+    var random_data: [*]volatile u8 = @ptrFromInt(frame_start + frame_size);
 
     // Fill random data for AT_RANDOM
     for (0..random_data_size) |i| {
@@ -126,7 +162,7 @@ inline fn buildStack(
     const random_addr = @intFromPtr(random_data);
 
     // Build the frame from bottom (low address) upward
-    var sp: [*c]usize = @ptrFromInt(frame_start);
+    var sp: [*]volatile usize = @ptrFromInt(frame_start);
 
     // argc
     sp[0] = argc;
@@ -156,7 +192,7 @@ inline fn buildStack(
     sp[1] = phdr_num;
     sp += 2;
     sp[0] = elf.AT_PHENT;
-    sp[1] = @sizeOf(elf.Elf64_Phdr);
+    sp[1] = phdr_ent_size;
     sp += 2;
     sp[0] = elf.AT_PAGESZ;
     sp[1] = pagesize;
@@ -177,17 +213,47 @@ inline fn buildStack(
 // ============================================================
 // Load and run ELF from memory
 // ============================================================
-const pagesize = 4096;
-inline fn load_and_run(elf_contents: [*c]u8, argc: usize, argv: [*c][*c]const u8, envp: [*c][*c]u8) void {
-    const eh: *elf.Elf64_Ehdr = @ptrCast(@alignCast(elf_contents));
-    const e_phoff = eh.e_phoff;
+/// The syscall mmap alignment is the runtime page size. x86 uses 4 KiB, but
+/// arm64 and riscv64 kernels may use 16 or 64 KiB pages.
+inline fn detectPageSize(envp: [*c][*c]u8) usize {
+    var ep = envp;
+    if (ep != null) {
+        while (ep[0] != null) ep += 1;
+        ep += 1;
+    }
+    if (ep == null) return 4096;
+
+    const auxv: [*]usize = @ptrCast(ep);
+    var i: usize = 0;
+    while (auxv[i * 2] != elf.AT_NULL) : (i += 1) {
+        if (auxv[i * 2] == elf.AT_PAGESZ) {
+            const size = auxv[i * 2 + 1];
+            if (size >= 4096 and (size & (size - 1)) == 0) return size;
+            break;
+        }
+    }
+    return 4096;
+}
+
+inline fn load_and_run(
+    comptime Ehdr: type,
+    comptime Phdr: type,
+    elf_contents: [*c]u8,
+    argc: usize,
+    argv: [*c][*c]const u8,
+    envp: [*c][*c]u8,
+    pagesize: usize,
+) void {
+    const is_32 = Ehdr == elf.Elf32_Ehdr;
+    const eh: *Ehdr = @ptrCast(@alignCast(elf_contents));
+    const e_phoff: usize = @intCast(eh.e_phoff);
     const e_phnum = eh.e_phnum;
 
-    var phdrs: [*c]elf.Elf64_Phdr = @ptrCast(@alignCast(elf_contents + @as(usize, @intCast(e_phoff))));
+    var phdrs: [*c]Phdr = @ptrCast(@alignCast(elf_contents + e_phoff));
 
     const mask: usize = pagesize - 1;
 
-    var min_vaddr: usize = @bitCast(@as(i64, -1));
+    var min_vaddr: u64 = std.math.maxInt(u64);
     var max_vaddr: u64 = 0;
 
     // Find min/max vaddr across LOAD segments
@@ -195,14 +261,15 @@ inline fn load_and_run(elf_contents: [*c]u8, argc: usize, argv: [*c][*c]const u8
         const ph = &phdrs[i];
         if (ph.p_type != elf.PT_LOAD)
             continue;
-        if (ph.p_vaddr < min_vaddr)
-            min_vaddr = ph.p_vaddr;
-        if (ph.p_vaddr + ph.p_memsz > max_vaddr)
-            max_vaddr = ph.p_vaddr + ph.p_memsz;
+        const vaddr: u64 = ph.p_vaddr;
+        const memsz: u64 = ph.p_memsz;
+        if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (vaddr + memsz > max_vaddr) max_vaddr = vaddr + memsz;
     }
 
-    const aligned_min = min_vaddr & ~@as(u64, mask);
-    const total_size = (max_vaddr - aligned_min + mask) & ~@as(u64, mask);
+    const page_mask: u64 = @intCast(mask);
+    const aligned_min = min_vaddr & ~page_mask;
+    const total_size: usize = @intCast((max_vaddr - aligned_min + page_mask) & ~page_mask);
 
     // Reserve address space via raw syscall
     const reserved_int = sys_mmap(0, total_size, 0, mmapFlags(false), @bitCast(@as(isize, -1)), 0);
@@ -221,9 +288,11 @@ inline fn load_and_run(elf_contents: [*c]u8, argc: usize, argv: [*c][*c]const u8
         if (ph.p_type != elf.PT_LOAD)
             continue;
 
-        const seg_page_vaddr: usize = @intCast(ph.p_vaddr & ~@as(u64, mask));
-        const seg_page_offset: usize = @intCast(ph.p_vaddr - seg_page_vaddr);
-        const map_size: usize = @intCast((seg_page_offset + ph.p_memsz + mask) & ~@as(u64, mask));
+        const seg_vaddr: u64 = ph.p_vaddr;
+        const seg_memsz: u64 = ph.p_memsz;
+        const seg_page_vaddr: usize = @intCast(seg_vaddr & ~page_mask);
+        const seg_page_offset: usize = @intCast(seg_vaddr - seg_page_vaddr);
+        const map_size: usize = @intCast((seg_page_offset + seg_memsz + page_mask) & ~page_mask);
 
         const target_addr: usize = load_base + seg_page_vaddr;
         const seg_int = sys_mmap(target_addr, map_size, linux.PROT.READ | linux.PROT.WRITE, mmapFlags(true), @bitCast(@as(isize, -1)), 0);
@@ -242,52 +311,64 @@ inline fn load_and_run(elf_contents: [*c]u8, argc: usize, argv: [*c][*c]const u8
 
         // Set correct memory protections
         var mem_protect: usize = 0;
+        // Keep the flag-to-protection mapping scalar; RISC-V otherwise emits
+        // vector masks in .sdata, which is not part of the carved shellcode.
+        const mem_protect_ptr: *volatile usize = &mem_protect;
         if (ph.p_flags & elf.PF_R != 0)
-            mem_protect |= linux.PROT.READ;
+            mem_protect_ptr.* |= linux.PROT.READ;
         if (ph.p_flags & elf.PF_W != 0)
-            mem_protect |= linux.PROT.WRITE;
+            mem_protect_ptr.* |= linux.PROT.WRITE;
         if (ph.p_flags & elf.PF_X != 0)
-            mem_protect |= linux.PROT.EXEC;
+            mem_protect_ptr.* |= linux.PROT.EXEC;
 
-        _ = sys_mprotect(seg_int, map_size, mem_protect);
+        _ = sys_mprotect(seg_int, map_size, mem_protect_ptr.*);
     }
 
-    // Relocation logic
-    var dyn: [*c]elf.Elf64_Dyn = null;
-    for (0..e_phnum) |i| {
-        if (phdrs[i].p_type == elf.PT_DYNAMIC) {
-            dyn = @ptrFromInt(load_base + @as(usize, @intCast(phdrs[i].p_vaddr)));
-            break;
+    // Relocation logic. i386 static PIE startup applies its own RELATIVE
+    // relocations; doing it here as well would double the load bias.
+    if (comptime !is_32) {
+        var dyn: [*c]elf.Elf64_Dyn = null;
+        for (0..e_phnum) |i| {
+            if (phdrs[i].p_type == elf.PT_DYNAMIC) {
+                dyn = @ptrFromInt(load_base + @as(usize, @intCast(phdrs[i].p_vaddr)));
+                break;
+            }
         }
-    }
-    if (@intFromPtr(dyn) == 0) {
-        log.print("[x]PIE without PT_DYNAMIC", .{});
-        sys_exit(5);
-    }
+        if (@intFromPtr(dyn) == 0) {
+            log.print("[x]PIE without PT_DYNAMIC", .{});
+            sys_exit(5);
+        }
 
-    var rela: [*c]elf.Elf64_Rela = null;
-    var rela_sz: usize = 0;
+        var rela: [*c]elf.Elf64_Rela = null;
+        var rela_sz: usize = 0;
 
-    var d = dyn;
-    while (d.*.d_tag != elf.DT_NULL) : ({
-        d += 1;
-    }) {
-        if (d.*.d_tag == elf.DT_RELA)
-            rela = @ptrFromInt(load_base + @as(usize, @intCast(d.*.d_un.d_ptr)))
-        else if (d.*.d_tag == elf.DT_RELASZ)
-            rela_sz = @intCast(d.*.d_un.d_val);
-    }
+        var d = dyn;
+        while (d.*.d_tag != elf.DT_NULL) : ({
+            d += 1;
+        }) {
+            if (d.*.d_tag == elf.DT_RELA)
+                rela = @ptrFromInt(load_base + @as(usize, @intCast(d.*.d_un.d_ptr)))
+            else if (d.*.d_tag == elf.DT_RELASZ)
+                rela_sz = @intCast(d.*.d_un.d_val);
+        }
 
-    log.print("[+]reloc rela:{*} sz:{}", .{ rela, rela_sz });
-    const rela_cnt = rela_sz / @sizeOf(elf.Elf64_Rela);
-    for (0..rela_cnt) |i| {
-        const r = &rela[i];
-        if (ELF64_R_TYPE(r.r_info) == elf.R_X86_64_RELATIVE) {
-            const ptr: *align(1) u64 = @ptrFromInt(load_base + @as(usize, @intCast(r.r_offset)));
-            ptr.* = @intCast(load_base + @as(usize, @bitCast(r.r_addend)));
-        } else {
-            log.print("[x]unsupported relocation: {}", .{ELF64_R_TYPE(r.r_info)});
-            sys_exit(6);
+        log.print("[+]reloc rela:{*} sz:{}", .{ rela, rela_sz });
+        const rela_cnt = rela_sz / @sizeOf(elf.Elf64_Rela);
+        for (0..rela_cnt) |i| {
+            const r = &rela[i];
+            const relative_type: u32 = switch (builtin.cpu.arch) {
+                .x86_64 => elf.R_X86_64_RELATIVE,
+                .aarch64 => elf.R_AARCH64_RELATIVE,
+                .riscv64 => elf.R_RISCV_RELATIVE,
+                else => @compileError("unsupported ELF loader architecture"),
+            };
+            if (elfRelType(r.r_info) == relative_type) {
+                const ptr: *align(1) u64 = @ptrFromInt(load_base + @as(usize, @intCast(r.r_offset)));
+                ptr.* = @intCast(load_base + @as(usize, @bitCast(r.r_addend)));
+            } else {
+                log.print("[x]unsupported relocation: {}", .{elfRelType(r.r_info)});
+                sys_exit(6);
+            }
         }
     }
 
@@ -297,7 +378,7 @@ inline fn load_and_run(elf_contents: [*c]u8, argc: usize, argv: [*c][*c]const u8
         const ph = &phdrs[i];
         if (ph.p_type == elf.PT_LOAD and
             e_phoff >= ph.p_offset and
-            e_phoff < ph.p_offset + ph.p_filesz)
+            e_phoff < @as(u64, ph.p_offset) + ph.p_filesz)
         {
             phdr_addr = load_base + @as(usize, @intCast(ph.p_vaddr - ph.p_offset)) + @as(usize, @intCast(e_phoff));
             break;
@@ -311,23 +392,60 @@ inline fn load_and_run(elf_contents: [*c]u8, argc: usize, argv: [*c][*c]const u8
     const entry_point = load_base + @as(usize, @intCast(eh.e_entry));
     log.print("[+]entry point: 0x{X}", .{entry_point});
 
-    const stack_top = buildStack(argc, argv, envp, phdr_addr, e_phnum, entry_point);
+    const stack_top = buildStack(argc, argv, envp, phdr_addr, e_phnum, @sizeOf(Phdr), entry_point, pagesize);
 
     // Transfer control to entry point via inline assembly
-    asm volatile (
-        \\mov %[stack], %%rsp
-        \\xor %%rbp, %%rbp
-        \\xor %%rdx, %%rdx
-        \\jmp *%[entry]
-        :
-        : [stack] "r" (stack_top),
-          [entry] "r" (entry_point),
-        : "memory", "cc", "rdx", "rsi", "rcx", "rbx", "rdi", "rax"
-    );
+    switch (comptime builtin.cpu.arch) {
+        .x86 => asm volatile (
+            \\mov %[stack], %%esp
+            \\xor %%ebp, %%ebp
+            \\xor %%edx, %%edx
+            \\jmp *%[entry]
+            :
+            : [stack] "r" (stack_top),
+              [entry] "r" (entry_point),
+            : "memory"
+        ),
+        .x86_64 => asm volatile (
+            \\mov %[stack], %%rsp
+            \\xor %%rbp, %%rbp
+            \\xor %%rdx, %%rdx
+            \\jmp *%[entry]
+            :
+            : [stack] "r" (stack_top),
+              [entry] "r" (entry_point),
+            : "memory", "cc", "rdx", "rsi", "rcx", "rbx", "rdi", "rax"
+        ),
+        .aarch64 => asm volatile (
+            \\mov sp, %[stack]
+            \\br %[entry]
+            :
+            : [stack] "r" (stack_top),
+              [entry] "r" (entry_point),
+            : "memory"
+        ),
+        .riscv64 => asm volatile (
+            \\mv sp, %[stack]
+            \\jr %[entry]
+            :
+            : [stack] "r" (stack_top),
+              [entry] "r" (entry_point),
+            : "memory"
+        ),
+        else => @compileError("unsupported ELF loader architecture"),
+    }
     unreachable;
 }
 
-pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8, envp: [*c][*c]u8, data: [*c]u8) void {
+inline fn readX86DataArg() [*c]u8 {
+    var data: [*c]u8 = undefined;
+    asm volatile ("movl %%eax, %[data]"
+        : [data] "=r" (data),
+    );
+    return data;
+}
+
+inline fn run(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8, envp: [*c][*c]u8, data: [*c]u8) void {
     // data结构
     // 1. elf原始大小    4个字节
     // 2. elf压缩后大小  4个字节
@@ -419,6 +537,20 @@ pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8,
     depack.depack(packdata, @as([*]u8, @ptrFromInt(unpacked_addr))[0..rlen]);
     // 6. 调用load_and_run
     const unpacked: [*c]u8 = @ptrFromInt(unpacked_addr);
-    load_and_run(unpacked, argc, argv, envp);
+    if (comptime builtin.cpu.arch == .x86) {
+        load_and_run(elf.Elf32_Ehdr, elf.Elf32_Phdr, unpacked, argc, argv, envp, detectPageSize(envp));
+    } else {
+        load_and_run(elf.Elf64_Ehdr, elf.Elf64_Phdr, unpacked, argc, argv, envp, detectPageSize(envp));
+    }
+}
+
+pub export fn go(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8, envp: [*c][*c]u8, data: [*c]u8) void {
+    const actual_data = if (comptime builtin.cpu.arch == .x86) readX86DataArg() else data;
+    run(output_file, argc, argv, envp, actual_data);
 }
 pub export fn goEnd() void {}
+
+/// Debug-harness entry that uses the standard C ABI on every architecture.
+pub export fn goDebug(output_file: [*c]const u8, argc: usize, argv: [*c][*c]const u8, envp: [*c][*c]u8, data: [*c]u8) void {
+    run(output_file, argc, argv, envp, data);
+}

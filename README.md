@@ -6,7 +6,7 @@
 
 ### PE (Windows)
 
-1. 静态TLS的支持(比如rust的exe/dll)，目前只有IoM/c3/MemoryModulePP等支持部分操作系统
+1. 静态TLS支持（C/Rust 等生成的 exe/dll），目前只有 IoM/c3/MemoryModulePP 等支持部分操作系统
 2. 没有重定位表时，会尝试根据ImageBase申请内存
 3. 更彻底的擦除，除了擦除PE头之外，还擦除了导入表
 4. x86/x64/ARM64 native PE loader，ARM64 由 Zig 交叉编译
@@ -20,13 +20,14 @@
 5. 命令行参数最长 8100 字节，UTF-8 失败时回退 ANSI 代码页
 6. x86/x64/ARM64 三套位置无关 loader，无 .rdata 引用和基址重定位
 
-### ELF (Linux x86_64)
+### ELF (Linux x86 / x86_64 / ARM64 / RISC-V 64)
 
-1. 支持静态链接的PIE/ET_DYN ELF
+1. 支持 Linux 静态链接的 PIE/ET_DYN ELF，架构由 `e_machine` 自动识别
 2. 完整的ELF loader：段映射、RELATIVE重定位、栈帧构建(auxv)
 3. Double fork脱离控制终端，后台执行，不产生僵尸进程
 4. 输出重定向到文件
 5. 切换工作目录到/tmp
+6. 使用运行时 `AT_PAGESZ` 映射段，兼容 4/16/64 KiB 页
 
 ## 编译
 
@@ -41,11 +42,18 @@ zig build
 | 文件 | 说明 |
 |------|------|
 | `zigdonut` | 生成器，将PE/.NET/ELF转为shellcode |
+| `zigdonut-32` | Linux x86 原生生成器 |
+| `zigdonut-arm64` | Linux ARM64 原生生成器 |
+| `zigdonut-riscv64` | Linux RISC-V 64 原生生成器 |
 | `zigdonut-arm64.exe` | Windows ARM64 原生生成器 |
-| `elfdebug` | ELF loader调试(独立可执行) |
-| `elfscloader` | ELF shellcode加载器(C语言) |
+| `elfdebug[-x86/-arm64/-riscv64]` | ELF loader调试(独立可执行) |
+| `elfscloader[-x86/-arm64/-riscv64]` | ELF shellcode加载器(C语言) |
+| `test_elf[-x86/-arm64/-riscv64]` | 各架构静态 PIE ELF 测试程序 |
 | `pedebugXX.exe` | PE loader调试 |
 | `dotnetdebugXX.exe` | .NET loader调试（直接加载程序集或执行 .sc） |
+
+生成器内嵌的 loader shellcode 统一使用 `src/bin/{name}_{arch}.sc`，
+例如 `peloader_x64.sc`、`dotnetloader_arm64.sc`、`elfloader_riscv64.sc`。
 
 ## 使用
 
@@ -72,6 +80,17 @@ zig build
 ```bash
 ./elfdebug ps
 ```
+
+32 位 x86、ARM64 和 RISC-V 64 的 ELF 同样直接生成，无需 `-a`：
+
+```bash
+./zigdonut test_elf-x86 test_elf-x86.sc
+./zigdonut test_elf-arm64 test_elf-arm64.sc
+./zigdonut test_elf-riscv64 test_elf-riscv64.sc
+```
+
+对应的 shellcode 必须由相同架构的进程加载；测试时可使用
+`qemu-i386` / `qemu-aarch64` / `qemu-riscv64`。
 
 ### .NET (Windows)
 
@@ -121,7 +140,7 @@ dotnetdebug64.exe hello.sc
 - ARM64 native PE 会刷新指令缓存，并支持 `DIR64`、`PAGEBASE_REL21`、`REL21`、`PAGEOFFSET_12A/12L` 重定位。
 - ARM64 TLS 通过 ntdll 中的 `LdrpHandleTlsData` 候选定位与 `.pdata` 函数边界校验完成静态 TLS 初始化。
 - 输入必须能被 Apultra 压缩；压缩后没有变小时，生成器返回退出码 `5` 且不写输出文件。
-- ELF 仅支持 x86_64 静态 PIE，并会在生成阶段校验程序头、动态表和 RELATIVE 重定位。
+- ELF 支持 x86、x86_64、ARM64、RISC-V 64 小端静态 PIE，并会在生成阶段校验程序头、动态表及对应架构的 RELATIVE 重定位。
 
 ### PE (Windows)
 
@@ -165,7 +184,7 @@ zig build test
 | `zig build test-unit` | host 单元测试：结构体布局、`netpe`、`depack`、blob、信封、CLI |
 | `zig build test-static` | 切出 `go..goEnd`、比对 `.sc`、检查重定位/绝对指针/`chkstk` |
 | `zig build test-gen` | 生成器 CLI、PE/ELF/.NET 分支、信封字段 |
-| `zig build test-elf` | 生成 `test_elf` shellcode，经 `elfscloader` 执行并断言 argc/argv/cwd/auxv |
+| `zig build test-elf` | 生成 x86/x86_64/ARM64/RISC-V 64 shellcode；本机有 QEMU 时执行并断言 argc/argv/cwd/auxv |
 | `zig build test-win` | Windows PE / .NET E2E（需要 Windows host 和 .NET Framework） |
 | `zig build test-win-arm64` | 原生 Windows ARM64 TLS、重定位和执行测试 |
 | `zig build test-all` | `test` + `test-win` + `test-win-arm64` |

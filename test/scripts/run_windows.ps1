@@ -217,23 +217,43 @@ function Build-Fixtures([string]$Csc, [string]$Fixtures) {
     if ($LASTEXITCODE -ne 0) { Fail "csc runtime_info" }
 }
 
+function Build-PeFixture([string]$Target, [string]$Name) {
+    $path = Join-Path $OutDir "$Name.exe"
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & zig cc "-target" $Target "-O2" "-o" $path "testdata\pe\test_pe.c" 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($code -ne 0) {
+        Write-Host $output
+        Fail "compile $Name"
+    }
+    Pass "compile $Name"
+    return $path
+}
+
 # ---------------------------------------------------------------------------
 # PE cases (no CLR required)
 # ---------------------------------------------------------------------------
 
-$pe32 = Join-Path $OutDir "pe32.sc"
-Invoke-Generator @("-w", "testdata\rusthello32.exe", $pe32) "gen-pe32"
+$pe32Exe = Build-PeFixture "x86-windows-gnu" "test_pe_x86"
+$pe32 = Join-Path $OutDir "pe32_tls.sc"
+Invoke-Generator @("-w", $pe32Exe, $pe32) "gen-pe32-tls"
 $r = Invoke-Runner $Runner32 $pe32
 if ($r.ExitCode -ne 0) { Fail "pe32 exit $($r.ExitCode)" }
-if (-not $r.Out.Contains("Hello, world!")) { Fail "pe32 stdout missing 'Hello, world!'" }
-Pass "pe32"
+if (-not $r.Out.Contains("test pe tls=8")) { Fail "pe32 stdout missing TLS result" }
+Pass "pe32-tls"
 
-$pe64 = Join-Path $OutDir "pe64.sc"
-Invoke-Generator @("-w", "testdata\rusthello64.exe", $pe64) "gen-pe64"
+$pe64Exe = Build-PeFixture "x86_64-windows-gnu" "test_pe_x64"
+$pe64 = Join-Path $OutDir "pe64_tls.sc"
+Invoke-Generator @("-w", $pe64Exe, $pe64) "gen-pe64-tls"
 $r = Invoke-Runner $Runner64 $pe64
 if ($r.ExitCode -ne 0) { Fail "pe64 exit $($r.ExitCode)" }
-if (-not $r.Out.Contains("Hello, world!")) { Fail "pe64 stdout missing 'Hello, world!'" }
-Pass "pe64"
+if (-not $r.Out.Contains("test pe tls=8")) { Fail "pe64 stdout missing TLS result" }
+Pass "pe64-tls"
 
 # ---------------------------------------------------------------------------
 # .NET cases

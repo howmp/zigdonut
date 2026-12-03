@@ -93,18 +93,131 @@ check_artifacts() {
         zig-out/bin/pedebug32.exe \
         zig-out/bin/pedebug64.exe \
         zig-out/bin/elfdebug \
+        zig-out/bin/elfdebug-x86 \
+        zig-out/bin/elfdebug-arm64 \
+        zig-out/bin/elfdebug-riscv64 \
         zig-out/bin/elfscloader \
+        zig-out/bin/elfscloader-x86 \
+        zig-out/bin/elfscloader-arm64 \
+        zig-out/bin/elfscloader-riscv64 \
         zig-out/bin/test_elf \
+        zig-out/bin/test_elf-x86 \
+        zig-out/bin/test_elf-arm64 \
+        zig-out/bin/test_elf-riscv64 \
         zig-out/bin/zigdonut \
-        src/bin/dotnetloader32.sc \
-        src/bin/dotnetloader64.sc \
-        src/bin/dotnetloaderarm64.sc \
-        src/bin/peloader32.sc \
-        src/bin/peloader64.sc \
-        src/bin/peloaderarm64.sc \
-        src/bin/elfloader64.sc; do
+        zig-out/bin/zigdonut-32 \
+        zig-out/bin/zigdonut-arm64 \
+        zig-out/bin/zigdonut-riscv64 \
+        src/bin/dotnetloader_x86.sc \
+        src/bin/dotnetloader_x64.sc \
+        src/bin/dotnetloader_arm64.sc \
+        src/bin/peloader_x86.sc \
+        src/bin/peloader_x64.sc \
+        src/bin/peloader_arm64.sc \
+        src/bin/elfloader_x64.sc \
+        src/bin/elfloader_x86.sc \
+        src/bin/elfloader_arm64.sc \
+        src/bin/elfloader_riscv64.sc; do
         [ -s "$f" ] || fail "missing or empty artifact: $f"
     done
+}
+
+check_cross_elf_envelopes() {
+    run_case gen-elf-x86 "$gen" zig-out/bin/test_elf-x86 "$out/test_elf-x86.sc"
+    run_case inspect-elf-x86 "$inspect" "$out/test_elf-x86.sc" \
+        --expect-kind elf --expect-arch x86 \
+        --loader-file src/bin/elfloader_x86.sc --raw-out "$out/test_elf-x86.raw"
+    assert_same "$out/test_elf-x86.raw" zig-out/bin/test_elf-x86
+
+    run_case gen-elf-arm64 "$gen" zig-out/bin/test_elf-arm64 "$out/test_elf-arm64.sc"
+    run_case inspect-elf-arm64 "$inspect" "$out/test_elf-arm64.sc" \
+        --expect-kind elf --expect-arch arm64 \
+        --loader-file src/bin/elfloader_arm64.sc --raw-out "$out/test_elf-arm64.raw"
+    assert_same "$out/test_elf-arm64.raw" zig-out/bin/test_elf-arm64
+
+    run_case gen-elf-riscv64 "$gen" zig-out/bin/test_elf-riscv64 "$out/test_elf-riscv64.sc"
+    run_case inspect-elf-riscv64 "$inspect" "$out/test_elf-riscv64.sc" \
+        --expect-kind elf --expect-arch riscv64 \
+        --loader-file src/bin/elfloader_riscv64.sc --raw-out "$out/test_elf-riscv64.raw"
+    assert_same "$out/test_elf-riscv64.raw" zig-out/bin/test_elf-riscv64
+}
+
+check_cross_generators() {
+    for arch in x86 arm64 riscv64; do
+        local generator
+        case "$arch" in
+            x86) generator="zig-out/bin/zigdonut-32" ;;
+            *) generator="zig-out/bin/zigdonut-$arch" ;;
+        esac
+        local fixture="zig-out/bin/test_elf-$arch"
+        local generated="$out/test_elf-$arch-native.sc"
+        local qemu
+        case "$arch" in
+            x86) qemu="qemu-i386" ;;
+            *) qemu="qemu-$arch" ;;
+        esac
+        case "$(uname -m):$arch" in
+            i386:x86|i486:x86|i586:x86|i686:x86)
+                run_case "gen-elf-$arch-generator" "$generator" "$fixture" "$generated"
+                ;;
+            aarch64:arm64|arm64:arm64|riscv64:riscv64)
+                run_case "gen-elf-$arch-generator" "$generator" "$fixture" "$generated"
+                ;;
+            *)
+                if command -v "$qemu" >/dev/null 2>&1; then
+                    run_case "gen-elf-$arch-generator" "$qemu" "$generator" "$fixture" "$generated"
+                else
+                    skip "$arch native generator execution (install $qemu)"
+                    continue
+                fi
+                ;;
+        esac
+        run_case "inspect-elf-$arch-generator" "$inspect" "$generated" \
+            --expect-kind elf --expect-arch "$arch" \
+            --loader-file "src/bin/elfloader_$arch.sc"
+    done
+}
+
+run_cross_elf() {
+    local arch="$1"
+    local qemu="$2"
+    local loader="zig-out/bin/elfscloader-$arch"
+    local output="$out/test_elf_$arch.txt"
+    rm -f "$output"
+
+    local runner=("$qemu")
+    case "$(uname -m):$arch" in
+        i386:x86|i486:x86|i586:x86|i686:x86)
+            runner=("$loader")
+            ;;
+        aarch64:arm64|arm64:arm64|riscv64:riscv64)
+            runner=("$loader")
+            ;;
+        *)
+            if ! command -v "$qemu" >/dev/null 2>&1; then
+                skip "$arch execution (install $qemu)"
+                return
+            fi
+            ;;
+    esac
+
+    if [ "${#runner[@]}" -eq 1 ] && [ "${runner[0]}" != "$loader" ]; then
+        "${runner[@]}" "$loader" "$out/test_elf-$arch.sc" "$output" myarg1 myarg2 >"$out/logs/elf-$arch-loader.log" 2>&1 || fail "elf-$arch-loader"
+    else
+        "$loader" "$out/test_elf-$arch.sc" "$output" myarg1 myarg2 >"$out/logs/elf-$arch-loader.log" 2>&1 || fail "elf-$arch-loader"
+    fi
+    for _ in $(seq 1 300); do
+        if [ -f "$output" ] && grep -Fq "auxv: AT_NULL" "$output"; then
+            break
+        fi
+        sleep 0.1
+    done
+    [ -f "$output" ] && grep -Fq "auxv: AT_NULL" "$output" || fail "ELF $arch test produced no complete output: $output"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        grep -Fq -- "$line" "$output" || fail "ELF $arch output is missing: $line"
+    done <test/expected/elf_test_elf.txt
+    pass "elf-$arch-run"
 }
 
 check_dotnet_envelopes() {
@@ -117,19 +230,19 @@ check_dotnet_envelopes() {
     run_case inspect-dotnet64 "$inspect" "$out/dotnet64.sc" \
         --expect-kind pe --expect-type 2 --expect-runtime v4.0.30319 \
         --expect-args-len 0 --expect-asm-len "$asm_len" \
-        --loader-file src/bin/dotnetloader64.sc --raw-out "$out/dotnet64.raw"
+        --loader-file src/bin/dotnetloader_x64.sc --raw-out "$out/dotnet64.raw"
     assert_grep "$out/logs/inspect-dotnet64.log" "blob magic=314e4c44"
 
     run_case gen-dotnet32 "$gen" -a x86 "$hello" "$out/dotnet32.sc"
     run_case inspect-dotnet32 "$inspect" "$out/dotnet32.sc" \
         --expect-kind pe --expect-type 2 --expect-args-len 0 \
-        --loader-file src/bin/dotnetloader32.sc
+        --loader-file src/bin/dotnetloader_x86.sc
     assert_grep "$out/logs/inspect-dotnet32.log" "arch=x86"
 
     if [ -f "$fixtures/hello_args_x64.exe" ]; then
         run_case gen-dotnet-pe32plus "$gen" -a x64 "$fixtures/hello_args_x64.exe" "$out/dotnet_pe32plus.sc"
         run_case inspect-dotnet-pe32plus "$inspect" "$out/dotnet_pe32plus.sc" \
-            --expect-kind pe --expect-type 2 --loader-file src/bin/dotnetloader64.sc
+            --expect-kind pe --expect-type 2 --loader-file src/bin/dotnetloader_x64.sc
         assert_grep "$out/logs/inspect-dotnet-pe32plus.log" "arch=x64"
     else
         skip "PE32+ .NET fixture unavailable"
@@ -138,7 +251,7 @@ check_dotnet_envelopes() {
     run_case gen-dotnet-args "$gen" -p "a b" "$hello" "$out/dotnet_args.sc"
     run_case inspect-dotnet-args "$inspect" "$out/dotnet_args.sc" \
         --expect-type 2 --expect-args-len 3 \
-        --loader-file src/bin/dotnetloader64.sc
+        --loader-file src/bin/dotnetloader_x64.sc
 
     run_case gen-dotnet-noargs "$gen" "$fixtures/hello_none.exe" "$out/dotnet_noargs.sc"
     run_case inspect-dotnet-noargs "$inspect" "$out/dotnet_noargs.sc" \
@@ -147,7 +260,7 @@ check_dotnet_envelopes() {
     run_case gen-dotnet-dll "$gen" -c Demo.Lib -m Run -p "x y" "$fixtures/lib_static.dll" "$out/dotnet_dll.sc"
     run_case inspect-dotnet-dll "$inspect" "$out/dotnet_dll.sc" \
         --expect-type 1 --expect-class Demo.Lib --expect-method Run \
-        --expect-args-len 3 --loader-file src/bin/dotnetloader64.sc
+        --expect-args-len 3 --loader-file src/bin/dotnetloader_x64.sc
 
     run_case gen-dotnet-domain "$gen" -d demo "$hello" "$out/dotnet_domain.sc"
     run_case inspect-dotnet-domain "$inspect" "$out/dotnet_domain.sc" \
@@ -174,7 +287,7 @@ check_dotnet_envelopes() {
             run_case gen-arm64-dotnet "$gen" "$out/arm64_dotnet.exe" "$out/arm64_dotnet.sc"
             run_case inspect-arm64-dotnet "$inspect" "$out/arm64_dotnet.sc" \
                 --expect-kind pe --expect-arch arm64 --expect-type 2 \
-                --loader-file src/bin/dotnetloaderarm64.sc
+                --loader-file src/bin/dotnetloader_arm64.sc
         else
             skip "ARM64 .NET fixture unavailable"
         fi
@@ -202,25 +315,27 @@ if [ "$mode" = "gen" ]; then
     # --- PE branches -----------------------------------------------------
     run_case gen-pe64 "$gen" testdata/rusthello64.exe "$out/pe64.sc"
     run_case inspect-pe64 "$inspect" "$out/pe64.sc" --expect-kind pe --expect-wipe 0 \
-        --loader-file src/bin/peloader64.sc --raw-out "$out/pe64.raw"
+        --loader-file src/bin/peloader_x64.sc --raw-out "$out/pe64.raw"
     assert_same "$out/pe64.raw" testdata/rusthello64.exe
 
     run_case gen-pe32 "$gen" testdata/rusthello32.exe "$out/pe32.sc"
     run_case inspect-pe32 "$inspect" "$out/pe32.sc" --expect-kind pe --expect-wipe 0 \
-        --loader-file src/bin/peloader32.sc --raw-out "$out/pe32.raw"
+        --loader-file src/bin/peloader_x86.sc --raw-out "$out/pe32.raw"
     assert_same "$out/pe32.raw" testdata/rusthello32.exe
 
     run_case gen-pe64-w "$gen" -w testdata/rusthello64.exe "$out/pe64_w.sc"
     run_case inspect-pe64-w "$inspect" "$out/pe64_w.sc" --expect-kind pe --expect-wipe 1 \
-        --loader-file src/bin/peloader64.sc --raw-out "$out/pe64_w.raw"
+        --loader-file src/bin/peloader_x64.sc --raw-out "$out/pe64_w.raw"
     assert_same "$out/pe64_w.raw" testdata/rusthello64.exe
 
     # --- ELF branch ------------------------------------------------------
     run_case gen-elf "$gen" "$test_elf" "$out/test_elf.sc"
     run_case inspect-elf "$inspect" "$out/test_elf.sc" --expect-kind elf \
-        --loader-file src/bin/elfloader64.sc --raw-out "$out/test_elf.raw"
+        --loader-file src/bin/elfloader_x64.sc --raw-out "$out/test_elf.raw"
     assert_same "$out/test_elf.raw" "$test_elf"
     assert_grep "$out/logs/inspect-elf.log" "elf class=2"
+    check_cross_elf_envelopes
+    check_cross_generators
 
     cp "$test_elf" "$out/incompressible.elf" || fail "copy incompressible fixture"
     head -c 1048576 /dev/urandom >>"$out/incompressible.elf"
@@ -249,12 +364,12 @@ if [ "$mode" = "gen" ]; then
         assert_no_file "$out/elf32.sc"
 
         run_case build-arm64-pe zig cc -target aarch64-windows-gnu -O2 \
-            -o "$out/arm64.exe" testdata/pe/hello_arm64.c
-        run_case gen-arm64 "$gen" "$out/arm64.exe" "$out/arm64.sc"
+            -o "$out/test_pe_arm64.exe" testdata/pe/test_pe.c
+        run_case gen-arm64 "$gen" "$out/test_pe_arm64.exe" "$out/arm64.sc"
         run_case inspect-arm64 "$inspect" "$out/arm64.sc" \
             --expect-kind pe --expect-arch arm64 \
-            --loader-file src/bin/peloaderarm64.sc --raw-out "$out/arm64.raw"
-        assert_same "$out/arm64.raw" "$out/arm64.exe"
+            --loader-file src/bin/peloader_arm64.sc --raw-out "$out/arm64.raw"
+        assert_same "$out/arm64.raw" "$out/test_pe_arm64.exe"
 
         long_args=$(python3 -c 'print("a" * 8101, end="")')
         run_case_expect 1 gen-args-too-long "$gen" -p "$long_args" testdata/rusthello64.exe "$out/long.sc"
@@ -279,8 +394,10 @@ elif [ "$mode" = "elf" ]; then
     check_artifacts
     run_case gen-elf "$gen" "$test_elf" "$out/test_elf.sc"
     run_case inspect-elf "$inspect" "$out/test_elf.sc" --expect-kind elf \
-        --loader-file src/bin/elfloader64.sc --raw-out "$out/test_elf.raw"
+        --loader-file src/bin/elfloader_x64.sc --raw-out "$out/test_elf.raw"
     assert_same "$out/test_elf.raw" "$test_elf"
+
+    check_cross_elf_envelopes
 
     elf_out="$out/elf_output.txt"
     rm -f "$elf_out"
@@ -323,6 +440,10 @@ elif [ "$mode" = "elf" ]; then
     zombies=$(ps -eo stat=,comm= | awk '$1 ~ /^Z/ && $2 == "test_elf" {print $0}')
     [ -z "$zombies" ] || fail "zombie test_elf process: $zombies"
     pass elf-output
+
+    run_cross_elf x86 qemu-i386
+    run_cross_elf arm64 qemu-aarch64
+    run_cross_elf riscv64 qemu-riscv64
 else
     echo "unknown mode: $mode" >&2
     exit 2

@@ -1,7 +1,9 @@
 //! Shellcode envelope layout shared by the generator and every loader.
 //!
 //!   x86/x64: E8 <instlen> | rawlen | packlen | key[128] | [wipe] | payload | pop | loader
-//!   ARM64:   ADR x0, info | B loader | info | payload | padding | loader
+//!   ARM64:   ADR x0/x4, info | B loader | info | payload | padding | loader
+//!   RISC-V:  AUIPC a4, 0 | ADDI a4, a4, 16 | AUIPC t0, hi | JALR x0, lo(t0)
+//!            | info | payload | padding | loader
 //!
 //! PE payloads carry a header-wipe flag, ELF payloads do not.  All offsets are
 //! relative to the info block, i.e. the address the loader receives after the
@@ -18,7 +20,7 @@ const std = @import("std");
 
 pub const key_len: usize = 128;
 
-pub const Arch = enum { x86, x64, arm64 };
+pub const Arch = enum { x86, x64, arm64, riscv64 };
 
 pub const call_opcode: u8 = 0xE8;
 pub const instlen_off: usize = 1;
@@ -45,7 +47,18 @@ pub const arm64_stub_len: usize = 8;
 pub const arm64_info_off: usize = arm64_stub_len;
 pub const arm64_pe_header_len: usize = arm64_info_off + pe_info_len; // 145
 pub const arm64_adr_x0_info: u32 = 0x10000040;
+/// Linux entry stub: `ADR x4, info`; the SysV data argument is fifth.
+pub const arm64_adr_x4_info: u32 = 0x10000044;
 pub const arm64_branch_opcode: u32 = 0x14000000;
+
+/// RISC-V Linux entry stub. The first two instructions point a4 (the fifth
+/// integer argument) at the info block, then jump to the loader.
+pub const riscv_stub_len: usize = 16;
+pub const riscv_info_off: usize = riscv_stub_len;
+pub const riscv_auipc_a4_0: u32 = 0x00000717;
+pub const riscv_addi_a4_a4_16: u32 = 0x01070713;
+pub const riscv_auipc_opcode: u32 = 0x17;
+pub const riscv_jalr_opcode: u32 = 0x67;
 
 pub inline fn align4(value: usize) usize {
     return (value + 3) & ~@as(usize, 3);
@@ -57,13 +70,52 @@ pub const pop_pe: u8 = 0x59;
 pub const pop_pe_x86 = [3]u8{ 0x5A, 0x51, 0x52 };
 /// x86_64: `pop r8`.
 pub const pop_elf = [2]u8{ 0x41, 0x58 };
+/// i386: `pop eax`; the loader reads its data argument from this caller-saved
+/// register so the cdecl caller's ebx/esi/edi remain untouched.
+pub const pop_elf_x86: u8 = 0x58;
 
 pub const elf_trailer_len = pop_elf.len;
+
+pub inline fn elf_info_offset(arch: Arch) usize {
+    return switch (arch) {
+        .x86 => info_off,
+        .x64 => info_off,
+        .arm64 => arm64_info_off,
+        .riscv64 => riscv_info_off,
+    };
+}
+
+pub inline fn elf_header_len_for(arch: Arch) usize {
+    return switch (arch) {
+        .x86 => elf_header_len,
+        .x64 => elf_header_len,
+        .arm64 => arm64_info_off + elf_info_len,
+        .riscv64 => riscv_info_off + elf_info_len,
+    };
+}
+
+pub inline fn elf_trailer_len_for(arch: Arch) usize {
+    return switch (arch) {
+        .x64 => pop_elf.len,
+        .x86 => 1,
+        .arm64, .riscv64 => 0,
+    };
+}
+
+pub inline fn elf_loader_offset(arch: Arch, packlen: usize) usize {
+    return switch (arch) {
+        .x86 => elf_header_len + packlen + 1,
+        .x64 => elf_header_len + packlen + pop_elf.len,
+        .arm64, .riscv64 => align4(elf_header_len_for(arch) + packlen),
+    };
+}
+
 pub inline fn pe_trailer_len(arch: Arch) usize {
     return switch (arch) {
         .x86 => 1 + pop_pe_x86.len,
         .x64 => 1,
         .arm64 => 0,
+        .riscv64 => unreachable,
     };
 }
 
@@ -71,6 +123,7 @@ pub inline fn pe_payload_offset(arch: Arch) usize {
     return switch (arch) {
         .x86, .x64 => pe_header_len,
         .arm64 => arm64_pe_header_len,
+        .riscv64 => unreachable,
     };
 }
 
@@ -78,6 +131,7 @@ pub inline fn pe_loader_offset(arch: Arch, packlen: usize) usize {
     return switch (arch) {
         .x86, .x64 => pe_header_len + packlen + pe_trailer_len(arch),
         .arm64 => align4(arm64_pe_header_len + packlen),
+        .riscv64 => unreachable,
     };
 }
 

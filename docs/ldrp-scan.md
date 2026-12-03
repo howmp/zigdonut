@@ -97,3 +97,52 @@ before the filter reference.
 .pdata:1801D3930 70 B5 00 00 B5 BB 00 00   RUNTIME_FUNCTION <BeginAddress, EndAddress>
 .pdata:1801D3930 84 1C 1A 00                 UnwindData
 ```
+
+## ARM64
+
+ARM64 code references the narrow string with either one `ADR` or an
+`ADRP`/`ADD` pair, depending on the distance between the filter and the
+string. Both forms are accepted because the instruction displacement changes
+between Windows builds.
+
+```
+.text:... LdrpHandleTlsData$filt$0:
+.text:... 10000000      adr     x0, aLdrphandletlsd ; "LdrpHandleTlsData"
+; or
+.text:... 90000000      adrp    x0, page(aLdrphandletlsd)
+.text:... 91000000      add     x0, x0, #lo12(aLdrphandletlsd)
+```
+
+1. Decode `ADR` as `PC + sign_extend(immhi:immlo)` and check whether the
+   target equals the string address. For the pair form, require that the
+   `ADD` source register matches the `ADRP` destination register, then decode
+   its 12-bit unsigned offset.
+2. Treat the instruction PC as a possible filter address. ARM64 `.pdata`
+   entries are sorted and packed as 8-byte records:
+
+```
+.pdata:... BeginAddress    UnwindData
+```
+
+   The function start is the greatest `BeginAddress <= filter_pc`; the next
+   entry begins the end boundary used for validation.
+
+3. The filter RVA also appears as the exception-handler RVA in the owning
+   function's XDATA. Scan `.pdata` records whose XDATA address is before the
+   filter reference and within 4 KiB. The XDATA header must have
+   `EXCEPTION_DATA` (`bit 20`) set.
+
+4. Calculate the exception-handler slot from the XDATA header:
+
+   - Header size is 4 bytes for extended unwind data, otherwise 8 bytes.
+   - Skip the epilog scope array unless `E` (single epilog, `bit 21`) is set.
+   - Skip `CodeWords * 4` bytes of unwind opcodes.
+   - The computed handler slot must end at or before the filter-RVA occurrence
+     and remain within the same 4 KiB XDATA window.
+
+5. Select the nearest valid XDATA owner and return that `.pdata` record's
+   `BeginAddress` as `LdrpHandleTlsData`. This owner-based lookup avoids
+   accepting an unrelated filter that merely mentions the same string.
+
+The implementation is split across `arm64FunctionStart`,
+`arm64XdataOwner`, and `findArm64` in `src/ldrp.zig`.
