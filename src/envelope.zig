@@ -94,14 +94,15 @@ inline fn layoutOffset(kind: Kind) usize {
     };
 }
 
-/// Write one envelope into `buf`. `payload` is XORed in place, matching the
-/// generator's ownership model. The default layout record describes a raw,
-/// unmodified loader and is primarily useful for tests and synthetic callers.
+/// Write one envelope into `buf`. The shared payload is XORed while it is
+/// copied, so callers can reuse a compressed payload for multiple artifacts.
+/// The default layout record describes a raw, unmodified loader and is
+/// primarily useful for tests and synthetic callers.
 pub fn encode(
     buf: []u8,
     kind: Kind,
     rawlen: usize,
-    payload: []u8,
+    payload: []const u8,
     key: *const [key_len]u8,
     wipe: bool,
     loader: []const u8,
@@ -119,7 +120,7 @@ pub fn encodeWithLayout(
     buf: []u8,
     kind: Kind,
     rawlen: usize,
-    payload: []u8,
+    payload: []const u8,
     key: *const [key_len]u8,
     wipe: bool,
     loader: []const u8,
@@ -130,7 +131,6 @@ pub fn encodeWithLayout(
     if (!supports(kind, arch)) return error.UnsupportedArch;
     const total = encodedLen(kind, payload.len, loader.len, arch);
     if (buf.len < total) return error.BufferTooSmall;
-    for (payload, 0..) |*byte, i| byte.* ^= key[i & (key_len - 1)];
 
     if (kind == .pe and arch == .arm64) {
         const loader_off = wire.pe_loader_offset(.arm64, payload.len);
@@ -142,7 +142,7 @@ pub fn encodeWithLayout(
         writeInfo(buf, wire.arm64_info_off, kind, rawlen, payload.len, key, wipe, layout);
 
         var off: usize = wire.arm64_pe_header_len;
-        @memcpy(buf[off .. off + payload.len], payload);
+        copyEncrypted(buf[off .. off + payload.len], payload, key);
         off += payload.len;
         @memset(buf[off..loader_off], 0);
         @memcpy(buf[loader_off .. loader_off + loader.len], loader);
@@ -161,7 +161,7 @@ pub fn encodeWithLayout(
         wire.wr32(buf, 4, wire.arm64_branch_opcode | @as(u32, @intCast(branch_delta >> 2)));
         writeInfo(buf, info_off, kind, rawlen, payload.len, key, wipe, layout);
 
-        @memcpy(buf[header_len .. header_len + payload.len], payload);
+        copyEncrypted(buf[header_len .. header_len + payload.len], payload, key);
         @memset(buf[header_len + payload.len .. loader_off], 0);
         @memcpy(buf[loader_off .. loader_off + loader.len], loader);
         std.debug.assert(loader_off + loader.len == total);
@@ -184,7 +184,7 @@ pub fn encodeWithLayout(
         wire.wr32(buf, 12, wire.riscv_jalr_opcode | (lo_bits << 20) | (5 << 15));
         writeInfo(buf, info_off, kind, rawlen, payload.len, key, wipe, layout);
 
-        @memcpy(buf[header_len .. header_len + payload.len], payload);
+        copyEncrypted(buf[header_len .. header_len + payload.len], payload, key);
         @memset(buf[header_len + payload.len .. loader_off], 0);
         @memcpy(buf[loader_off .. loader_off + loader.len], loader);
         std.debug.assert(loader_off + loader.len == total);
@@ -203,7 +203,7 @@ pub fn encodeWithLayout(
     writeInfo(buf, wire.info_off, kind, rawlen, payload.len, key, wipe, layout);
 
     var off: usize = wire.info_off + info_len;
-    @memcpy(buf[off .. off + payload.len], payload);
+    copyEncrypted(buf[off .. off + payload.len], payload, key);
     off += payload.len;
 
     switch (kind) {
@@ -230,6 +230,11 @@ pub fn encodeWithLayout(
     off += loader.len;
     std.debug.assert(off == total);
     return buf[0..total];
+}
+
+fn copyEncrypted(dst: []u8, payload: []const u8, key: *const [key_len]u8) void {
+    std.debug.assert(dst.len == payload.len);
+    for (payload, 0..) |byte, i| dst[i] = byte ^ key[i & (key_len - 1)];
 }
 
 pub const Parsed = struct {

@@ -12,6 +12,7 @@ test "defaults: infile outfile uses x64 and no wipe" {
     try std.testing.expect(!opts.arch_set);
     try expectString("in.bin", opts.infile);
     try expectString("out.sc", opts.outfile);
+    try std.testing.expectEqual(@as(usize, 1), opts.count);
     try std.testing.expectEqualStrings("", opts.cls);
     try std.testing.expectEqualStrings("", opts.method);
     try std.testing.expectEqualStrings("", opts.args);
@@ -68,6 +69,14 @@ test "-s accepts decimal and hexadecimal seeds" {
     try std.testing.expectEqual(@as(u64, 0x1234), hex.seed);
 }
 
+test "-n and --count set the artifact count" {
+    const short = try cli.parse(&.{ "zigdonut", "-n", "3", "in.bin", "out.sc" });
+    try std.testing.expectEqual(@as(usize, 3), short.count);
+
+    const long = try cli.parse(&.{ "zigdonut", "--count", "7", "in.bin", "out.sc" });
+    try std.testing.expectEqual(@as(usize, 7), long.count);
+}
+
 test "-h and --help stop parsing" {
     const short = try cli.parse(&.{ "zigdonut", "-h", "ignored" });
     try std.testing.expect(short.help);
@@ -96,6 +105,11 @@ test "bad -a value is rejected" {
 
 test "bad seed is rejected" {
     try std.testing.expectError(error.BadSeed, cli.parse(&.{ "zigdonut", "-s", "nope", "in", "out" }));
+}
+
+test "bad count is rejected" {
+    try std.testing.expectError(error.BadCount, cli.parse(&.{ "zigdonut", "-n", "0", "in", "out" }));
+    try std.testing.expectError(error.BadCount, cli.parse(&.{ "zigdonut", "--count", "nope", "in", "out" }));
 }
 
 test "empty argv is rejected" {

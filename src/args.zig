@@ -18,6 +18,7 @@ pub const Options = struct {
     domain: []const u8 = "",
     seed: u64 = 0,
     seed_set: bool = false,
+    count: usize = 1,
     infile: []const u8 = "",
     outfile: []const u8 = "",
     help: bool = false,
@@ -31,6 +32,8 @@ pub const ParseError = error{
     /// -a value is not x86, x64, or arm64.
     BadArch,
     BadSeed,
+    /// -n value is not a positive integer.
+    BadCount,
     /// Exactly two positional arguments (infile, outfile) are required.
     PositionalCount,
     /// More than two positional arguments.
@@ -92,6 +95,9 @@ pub fn parse(argv: []const [*:0]const u8) ParseError!Options {
             } else if (std.mem.eql(u8, a, "-s") or std.mem.eql(u8, a, "--seed")) {
                 opts.seed = std.fmt.parseInt(u64, v, 0) catch return error.BadSeed;
                 opts.seed_set = true;
+            } else if (std.mem.eql(u8, a, "-n") or std.mem.eql(u8, a, "--count")) {
+                opts.count = std.fmt.parseInt(usize, v, 10) catch return error.BadCount;
+                if (opts.count == 0) return error.BadCount;
             } else {
                 return error.UnknownOption;
             }

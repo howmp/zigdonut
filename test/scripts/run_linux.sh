@@ -74,6 +74,15 @@ assert_grep() {
     grep -Fq -- "$2" "$1" || fail "missing '$2' in $1"
 }
 
+assert_line_count() {
+    local want="$1"
+    local text="$2"
+    local file="$3"
+    local got
+    got=$(grep -Fc -- "$text" "$file" || true)
+    [ "$got" -eq "$want" ] || fail "expected $want lines containing '$text' in $file, got $got"
+}
+
 assert_same() {
     cmp -s "$1" "$2" || fail "files differ: $1 $2"
 }
@@ -368,6 +377,19 @@ if [ "$mode" = "gen" ]; then
     run_case inspect-elf-seed-c "$inspect" "$out/seed_c.sc" --loader-out "$out/seed_c.loader"
     assert_differs "$out/seed_a.loader" "$out/seed_c.loader"
 
+    rm -f "$out/batch_1.sc" "$out/batch_2.sc" "$out/batch_3.sc" "$out/batch.sc"
+    run_case gen-batch "$gen" -n 3 "$test_elf" "$out/batch.sc"
+    assert_no_file "$out/batch.sc"
+    for i in 1 2 3; do
+        assert_file "$out/batch_$i.sc"
+        run_case "inspect-batch-$i" "$inspect" "$out/batch_$i.sc" \
+            --expect-kind elf --loader-file src/bin/elfloader_x64.sc \
+            --raw-out "$out/batch_$i.raw"
+        assert_same "$out/batch_$i.raw" "$test_elf"
+    done
+    assert_differs "$out/batch_1.sc" "$out/batch_2.sc"
+    assert_line_count 1 "compress..." "$out/logs/gen-batch.log"
+
     check_cross_elf_envelopes
     check_cross_generators
 
@@ -381,6 +403,8 @@ if [ "$mode" = "gen" ]; then
     assert_grep "$out/logs/gen-help.log" "usage:"
     run_case_expect 1 gen-bad-arch "$gen" -a arm testdata/rusthello64.exe "$out/bad_arch.sc"
     assert_no_file "$out/bad_arch.sc"
+    run_case_expect 1 gen-bad-count "$gen" -n 0 testdata/rusthello64.exe "$out/bad_count.sc"
+    assert_no_file "$out/bad_count.sc"
     run_case_expect 2 gen-missing "$gen" "$out/does-not-exist.exe" "$out/missing.sc"
     assert_no_file "$out/missing.sc"
 

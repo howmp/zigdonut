@@ -67,11 +67,11 @@ test/
 - `dotnetabi_test.zig` / `abi_check.zig`：x86/x64 `VARIANT`、`SAFEARRAY`、
   `GUID` 布局；x86/x64/ARM64 以交叉编译对象检查。
 - `arm64reloc_test.zig`：ARM64 ADRP/ADR/ADD/LDR base relocation 指令修补。
-- `args_test.zig`：生成器 CLI 默认值、选项、缺值、未知选项、位置参数。
+- `args_test.zig`：生成器 CLI 默认值、选项、批量数量、缺值、未知选项、位置参数。
 - `dotnetblob_test.zig`：blob 写/解析往返、args 0/8100/8101、名称 255/256、
   截断、超长 assembly 长度、错误 magic/version/type、runtime 候选顺序。
 - `envelope_test.zig`：PE x86/x64/ARM64、Linux x86/x64/ARM64/RISC-V 64 信封偏移、wipe、layout 记录、
-  loader 尾部、损坏信封错误。
+  loader 尾部、可复用 payload 不被修改、损坏信封错误。
 - `loader_mutate_test.zig`：合成 x64/ARM64/RISC-V CFG 的基本块重排、x86 短跳转与 RISC-V 压缩跳转扩展、垃圾插入和分支目标修复。
 - `netpe_test.zig`：合成 PE32/PE32+、COM/BSJB、RVA 在 headers/越界、
   mixed-mode、坏头、runtime 截断。
@@ -98,7 +98,7 @@ Linux（`run_linux.sh`）：
 - PE64/PE32/`-w` → `peloader_x64.sc` / `peloader_x86.sc`，解包后与输入逐字节一致；
   同时校验多态 loader 已不同于原始 `.sc`；
 - Zig 交叉编译 ARM64 PE/.NET → `peloader_arm64.sc` / `dotnetloader_arm64.sc`，生成并检查 ARM64 envelope；
-- PE/ELF 生成阶段结构校验，以及不可压缩输入拒绝；
+- PE/ELF 生成阶段结构校验、不可压缩输入拒绝，以及 `-n` 批量产物的数量、命名和单次压缩；
 - `test_elf` → `elfloader_x64.sc`，校验多态 loader 已变化，并覆盖 600 个参数执行；
 - `test_elf-x86` / `test_elf-arm64` / `test_elf-riscv64` → 对应 loader；
   安装 QEMU user-mode 时用 `qemu-i386` / `qemu-aarch64` / `qemu-riscv64`

@@ -144,6 +144,18 @@ test "encodedLen matches encode for common sizes" {
     }
 }
 
+test "encode does not mutate a reusable payload" {
+    const payload = [_]u8{ 1, 2, 3, 4, 5 };
+    const loader = [_]u8{0xAA};
+    var key = makeKey(0x5A);
+    const total = env.encodedLen(.pe, payload.len, loader.len, .x64);
+    const buf = try allocator.alloc(u8, total);
+    defer allocator.free(buf);
+
+    _ = try env.encode(buf, .pe, 0x1000, &payload, &key, false, &loader, .x64);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, &payload);
+}
+
 test "parse rejects malformed envelopes" {
     const payload = [_]u8{ 1, 2, 3 };
     const loader = [_]u8{0xAA};

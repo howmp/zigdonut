@@ -30,6 +30,7 @@ fn usage() void {
         \\  -r <runtime>       CLR runtime version (default from metadata)
         \\  -d <domain>        AppDomain name (default: use default domain)
         \\  -s <seed>          loader layout seed (decimal or 0x-prefixed)
+        \\  -n, --count <count> number of .sc artifacts to generate (default 1)
         \\  -h                 help
         \\
     , .{});
@@ -81,8 +82,8 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
     }
 
     std.debug.print(
-        "infile: {s} outfile: {s} wipeheader: {}\n",
-        .{ opts.infile, opts.outfile, opts.wipe_header },
+        "infile: {s} outfile: {s} count: {} wipeheader: {}\n",
+        .{ opts.infile, opts.outfile, opts.count, opts.wipe_header },
     );
 
     const data = readFile(opts.infile) catch |err| {
@@ -167,7 +168,7 @@ fn writePeShellCode(data: []const u8, kind: validate.PeKind, opts: *const cli.Op
         .x64 => peloader64,
         .arm64 => peloaderArm64,
     };
-    try writePacked(.pe, data, opts.outfile, loader_sc, peArch(kind), opts.wipe_header, if (opts.seed_set) opts.seed else null);
+    try writePacked(.pe, data, opts.outfile, loader_sc, peArch(kind), opts.wipe_header, opts.count, if (opts.seed_set) opts.seed else null);
 }
 
 fn writeElfShellCode(data: []const u8, kind: validate.ElfKind, opts: *const cli.Options) !void {
@@ -183,7 +184,7 @@ fn writeElfShellCode(data: []const u8, kind: validate.ElfKind, opts: *const cli.
         .arm64 => .arm64,
         .riscv64 => .riscv64,
     };
-    try writePacked(.elf, data, opts.outfile, loader_sc, arch, false, if (opts.seed_set) opts.seed else null);
+    try writePacked(.elf, data, opts.outfile, loader_sc, arch, false, opts.count, if (opts.seed_set) opts.seed else null);
 }
 
 fn writeDotnetShellCode(data: []const u8, info: netpe.DotnetInfo, opts: *const cli.Options) !void {
@@ -234,12 +235,12 @@ fn writeDotnetShellCode(data: []const u8, info: netpe.DotnetInfo, opts: *const c
         .x64 => dotnetloader64,
         .arm64 => dotnetloaderArm64,
     };
-    try writePacked(.pe, blob, opts.outfile, loader_sc, cliArch(selected_arch), false, if (opts.seed_set) opts.seed else null);
+    try writePacked(.pe, blob, opts.outfile, loader_sc, cliArch(selected_arch), false, opts.count, if (opts.seed_set) opts.seed else null);
 }
 
-/// Compress `data` and write the shared architecture-specific entry stub,
-/// payload, and mutated loader envelope. `loader_artifact` is the single-file
-/// `.sc` bundle containing executable bytes followed by SCM1 metadata.
+/// Compress `data` once, then write `count` architecture-specific envelopes.
+/// `loader_artifact` is the single-file `.sc` bundle containing executable
+/// bytes followed by SCM1 metadata.
 fn writePacked(
     kind: envelope.Kind,
     data: []const u8,
@@ -247,39 +248,56 @@ fn writePacked(
     loader_artifact: []const u8,
     arch: envelope.Arch,
     wipe_header: bool,
+    count: usize,
     layout_seed: ?u64,
 ) !void {
+    std.debug.assert(count > 0);
     std.debug.print("compress...\n", .{});
     const zipdata = try ap_compress(data);
     defer allocator.free(zipdata);
     std.debug.print("compressed({}%) {} -> {}\n", .{ zipdata.len * 100 / data.len, data.len, zipdata.len });
     if (zipdata.len >= data.len) return error.NotCompressible;
 
-    var key: [envelope.key_len]u8 = undefined;
-    std.posix.getrandom(&key) catch unreachable;
-    std.debug.print("key: {s}\n", .{std.fmt.fmtSliceHexLower(&key)});
-
     const loader_bundle = try loader_meta_mod.splitBundle(loader_artifact);
-    const mutated_loader = try loader_mutate.mutate(allocator, loader_bundle.source, loader_bundle.metadata, arch, layout_seed);
-    defer allocator.free(mutated_loader.bytes);
-    std.debug.print(
-        "loader layout: seed=0x{x} junk={} blocks={} {}->{} bytes\n",
-        .{ mutated_loader.seed, mutated_loader.junk_count, mutated_loader.block_count, loader_bundle.source.len, mutated_loader.bytes.len },
-    );
 
-    const total = envelope.encodedLen(kind, zipdata.len, mutated_loader.bytes.len, arch);
-    const out = try allocator.alloc(u8, total);
-    defer allocator.free(out);
+    for (0..count) |index| {
+        const artifact_path = try artifactPath(outpath, index, count);
+        defer allocator.free(artifact_path);
 
-    const sc = try envelope.encodeWithLayout(out, kind, data.len, zipdata, &key, wipe_header, mutated_loader.bytes, arch, .{
-        .seed = mutated_loader.seed,
-        .source_hash = mutated_loader.source_hash,
-        .output_hash = mutated_loader.output_hash,
-        .junk_count = mutated_loader.junk_count,
-        .flags = (if (mutated_loader.junk_count != 0) loader_meta_mod.layout_flag_junk else 0) |
-            (if (mutated_loader.block_count > 1) loader_meta_mod.layout_flag_blocks else 0),
-    });
-    try writeFile(outpath, sc);
+        const seed = if (layout_seed) |base| base +% @as(u64, @intCast(index)) else null;
+        const mutated_loader = try loader_mutate.mutate(allocator, loader_bundle.source, loader_bundle.metadata, arch, seed);
+        defer allocator.free(mutated_loader.bytes);
+
+        var key: [envelope.key_len]u8 = undefined;
+        std.posix.getrandom(&key) catch unreachable;
+        std.debug.print("key: {s}\n", .{std.fmt.fmtSliceHexLower(&key)});
+        std.debug.print(
+            "loader layout: seed=0x{x} junk={} blocks={} {}->{} bytes\n",
+            .{ mutated_loader.seed, mutated_loader.junk_count, mutated_loader.block_count, loader_bundle.source.len, mutated_loader.bytes.len },
+        );
+
+        const total = envelope.encodedLen(kind, zipdata.len, mutated_loader.bytes.len, arch);
+        const out = try allocator.alloc(u8, total);
+        defer allocator.free(out);
+
+        const sc = try envelope.encodeWithLayout(out, kind, data.len, zipdata, &key, wipe_header, mutated_loader.bytes, arch, .{
+            .seed = mutated_loader.seed,
+            .source_hash = mutated_loader.source_hash,
+            .output_hash = mutated_loader.output_hash,
+            .junk_count = mutated_loader.junk_count,
+            .flags = (if (mutated_loader.junk_count != 0) loader_meta_mod.layout_flag_junk else 0) |
+                (if (mutated_loader.block_count > 1) loader_meta_mod.layout_flag_blocks else 0),
+        });
+        try writeFile(artifact_path, sc);
+        std.debug.print("artifact {}/{}: {s}\n", .{ index + 1, count, artifact_path });
+    }
+}
+
+fn artifactPath(outpath: []const u8, index: usize, count: usize) ![]u8 {
+    if (count == 1) return allocator.dupe(u8, outpath);
+    const ext = std.fs.path.extension(outpath);
+    const stem = outpath[0 .. outpath.len - ext.len];
+    return std.fmt.allocPrint(allocator, "{s}_{d}{s}", .{ stem, index + 1, ext });
 }
 
 fn readFile(path: []const u8) ![]u8 {

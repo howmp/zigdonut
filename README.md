@@ -38,6 +38,7 @@
 3. x86 短跳转和 RISC-V 压缩跳转自动扩展，直接分支与 fallthrough 由生成器重新修补
 4. 输出仍是可直接执行的 loader 机器码，不包含运行时解密/自修改阶段
 5. envelope info 记录 layout seed、loader 源/输出摘要和垃圾指令数量，便于检查和复现
+6. 单次运行可批量生成多个 `.sc`，压缩后的 payload 只计算一次，每个产物使用独立随机 key
 
 ## 编译
 
@@ -110,6 +111,19 @@ zig build
 对应的 shellcode 必须由相同架构的进程加载；测试时可使用
 `qemu-i386` / `qemu-aarch64` / `qemu-riscv64`。
 
+### 批量生成
+
+使用 `-n`/`--count` 一次生成多个 `.sc` 产物：
+
+```bash
+./zigdonut -n 5 input.exe output.sc
+```
+
+数量大于 1 时，输出文件名为 `output_1.sc` 到 `output_5.sc`；数量为 1
+（默认值）时仍使用原始 `output.sc`。同一次运行只压缩一次 payload，
+每个产物重新生成 XOR key 和 loader 多态布局。配合 `-s <seed>` 时，
+第 N 个产物使用 `seed + N - 1`，因此整批布局可复现。
+
 ### .NET (Windows)
 
 生成 .NET EXE 的 shellcode（默认 x64，runtime 从元数据读取）：
@@ -136,6 +150,7 @@ zigdonut.exe -c Namespace.Class -m Run -p "arg1 arg2" -d mydomain \
 | `-r <runtime>` | CLR 版本，默认读取程序集元数据 |
 | `-d <domain>` | AppDomain 名称；默认空，使用 Default AppDomain |
 | `-s <seed>` | loader 静态布局 seed，支持十进制或 `0x` 前缀；相同 seed 得到相同 loader 布局 |
+| `-n <count>` | 一次生成的 `.sc` 数量，默认 1；大于 1 时输出名追加 `_1` 到 `_N` |
 
 `-p` 为空时，.NET EXE 的 `Main(string[] args)` 使用宿主进程命令行
 （自动丢弃宿主 exe 路径）。DLL 没有 `-p` 时传 `null` 参数数组。
@@ -159,6 +174,7 @@ dotnetdebug64.exe hello.sc
 - ARM64 native PE 会刷新指令缓存，并支持 `DIR64`、`PAGEBASE_REL21`、`REL21`、`PAGEOFFSET_12A/12L` 重定位。
 - ARM64 TLS 通过 ntdll 中的 `LdrpHandleTlsData` 候选定位与 `.pdata` 函数边界校验完成静态 TLS 初始化。
 - 输入必须能被 Apultra 压缩；压缩后没有变小时，生成器返回退出码 `5` 且不写输出文件。
+- `-n` 必须为正整数；批量生成时压缩 payload 在内存中复用，仅重新生成 key、多态 loader 和 envelope。
 - ELF 支持 x86、x86_64、ARM64、RISC-V 64 小端静态 PIE，并会在生成阶段校验程序头、动态表及对应架构的 RELATIVE 重定位。
 
 ### PE (Windows)
