@@ -101,12 +101,13 @@ jobs:
 
           Copy-Item "zig-out/bin/zigdonut" $stage
           Copy-Item "zig-out/bin/zigdonut.exe" $stage
+          Copy-Item "zig-out/bin/zigdonut-arm64.exe" $stage
 
           $debug = @(
             "pedebug32.exe", "pedebug64.exe",
             "dotnetdebug32.exe", "dotnetdebug64.exe",
             "elfdebug", "elfscloader", "test_elf",
-            "runner32.exe", "runner64.exe"
+            "runner32.exe", "runner64.exe", "runnerarm64.exe"
           )
           foreach ($name in $debug) {
             Copy-Item (Join-Path "zig-out/bin" $name) (Join-Path $stage "debug")
@@ -121,3 +122,43 @@ jobs:
         with:
           files: ./dist/*.zip
           prerelease: ${{ contains(github.ref_name, '-') }}
+
+  windows-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Zig 0.13.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: "0.13.0"
+
+      - name: Versions
+        shell: pwsh
+        run: |
+          zig version
+          [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+
+      - name: Build
+        run: zig build
+
+      - name: Unit tests
+        run: zig build test-unit
+
+      - name: Static shellcode checks
+        run: zig build test-static
+
+      - name: Build runners
+        run: zig build runners
+
+      - name: ARM64 TLS and relocations
+        run: zig build test-win-arm64
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-test-logs
+          path: zig-cache/test/win-arm64
+          if-no-files-found: ignore

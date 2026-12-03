@@ -22,6 +22,7 @@
  */
 
 #include <windows.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -94,8 +95,23 @@ int main(int argc, char **argv) {
     memcpy(mem, buf, (size_t)len);
     free(buf);
 
+    if (!FlushInstructionCache(GetCurrentProcess(), mem, (SIZE_T)len)) {
+        fprintf(stderr, "FlushInstructionCache failed: %lu\n", GetLastError());
+        return 7;
+    }
+
     fprintf(stderr, "[runner] shellcode at %p len %ld\n", mem, len);
     fflush(stderr);
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    /* Force the ARM64 test image off its preferred base so base relocations
+     * are applied instead of becoming zero-delta no-ops. */
+    void *blocked = VirtualAlloc((void *)(uintptr_t)0x140000000ULL, 0x10000,
+                                 MEM_RESERVE, PAGE_NOACCESS);
+    fprintf(stderr, "[runner] preferred image base unavailable for relocation test (%s)\n",
+            blocked ? "reserved" : "already occupied");
+    fflush(stderr);
+#endif
 
     HANDLE th = CreateThread(NULL, 0, call_shellcode, mem, 0, NULL);
     if (!th) {

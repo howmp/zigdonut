@@ -1,7 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const windows = std.os.windows;
 const st = @import("pe.zig");
 const depack = @import("depack.zig");
+const arm64reloc = @import("arm64reloc.zig");
 const wire = @import("wire");
 const peb = @import("peb.zig");
 const ldrp = @import("ldrp.zig");
@@ -73,12 +75,21 @@ inline fn mapImage(apis: *ApiAddr, inst: []u8) ?PeImage {
     const has_reloc = (nt.FileHeader.Characteristics & st.IMAGE_FILE_RELOCS_STRIPPED) == 0;
     const image_size = nt.OptionalHeader.SizeOfImage;
 
-    const tmp = apis.VirtualAlloc.?(
-        if (has_reloc) 0 else nt.OptionalHeader.ImageBase,
+    const prefer_image_base = comptime builtin.cpu.arch == .aarch64;
+    var tmp = apis.VirtualAlloc.?(
+        if (!has_reloc or prefer_image_base) nt.OptionalHeader.ImageBase else 0,
         image_size + 4096,
         windows.MEM_COMMIT | windows.MEM_RESERVE,
         windows.PAGE_READWRITE,
     );
+    if (tmp == null and has_reloc and prefer_image_base) {
+        tmp = apis.VirtualAlloc.?(
+            0,
+            image_size + 4096,
+            windows.MEM_COMMIT | windows.MEM_RESERVE,
+            windows.PAGE_READWRITE,
+        );
+    }
     if (tmp == null) return null;
 
     return .{
@@ -103,21 +114,35 @@ inline fn copyImage(img: *const PeImage) void {
     }
 }
 
-inline fn applyRelocations(img: *const PeImage) void {
+inline fn applyRelocations(img: *const PeImage) bool {
     const rva = img.nt.OptionalHeader.DataDirectory[st.IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
-    if (rva == 0) return;
+    if (rva == 0) return true;
+    const load_delta: i64 = @bitCast(@as(u64, @intFromPtr(img.cs.ptr)) -% img.nt.OptionalHeader.ImageBase);
 
     var block: [*c]st.IMAGE_BASE_RELOCATION = rva2va([*c]st.IMAGE_BASE_RELOCATION, img.cs.ptr, rva);
     while (block.*.VirtualAddress != 0) {
         var entry: [*c]st.IMAGE_RELOC = @ptrCast(block + 1);
         const block_end = @intFromPtr(block) + block.*.SizeOfBlock;
         while (@intFromPtr(entry) != block_end) : (entry += 1) {
-            if (entry.*.typ != st.IMAGE_REL_TYPE) continue;
-            const ptr: *align(1) usize = @alignCast(@ptrCast(img.cs.ptr + block.*.VirtualAddress + entry.*.offset));
-            ptr.* = ptr.* + @as(usize, @intFromPtr(img.cs.ptr)) - img.nt.OptionalHeader.ImageBase;
+            if (entry.*.typ == 0) continue;
+            const target = img.cs.ptr + block.*.VirtualAddress + entry.*.offset;
+            if (entry.*.typ == st.IMAGE_REL_TYPE) {
+                const ptr: *align(1) usize = @ptrCast(target);
+                if (comptime @sizeOf(usize) == 8) {
+                    ptr.* +%= @as(usize, @bitCast(load_delta));
+                } else {
+                    ptr.* +%= @as(usize, @truncate(@as(u64, @bitCast(load_delta))));
+                }
+            } else if (comptime builtin.cpu.arch == .aarch64) {
+                const insn: *align(1) u32 = @ptrCast(target);
+                const patched = arm64reloc.apply(insn.*, entry.*.typ, load_delta);
+                if (patched == 0) return false;
+                insn.* = patched;
+            }
         }
         block = @ptrCast(@alignCast(entry));
     }
+    return true;
 }
 
 inline fn resolveImports(img: *const PeImage) void {
@@ -168,10 +193,24 @@ inline fn protectSections(img: *const PeImage) void {
     }
 }
 
+inline fn flushCode(img: *const PeImage) void {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        var api = FlushApi{};
+        if (!peb.resolve(FlushApi, &api)) img.apis.ExitProcess.?(-1);
+        const process_handle: windows.HANDLE = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
+        _ = api.FlushInstructionCache.?(process_handle, img.cs.ptr, img.nt.OptionalHeader.SizeOfImage);
+    }
+}
+
 inline fn installTls(img: *const PeImage) void {
     const tls_ldr = ldrp.find(img.apis.LoadLibraryA.?);
     if (tls_ldr != ldrp.not_found) {
         img.tls_entry.DllBase = img.cs.ptr;
+        if (comptime builtin.cpu.arch == .aarch64) {
+            img.tls_entry.EntryPoint = @ptrFromInt(rva2va(usize, img.cs.ptr, img.nt.OptionalHeader.AddressOfEntryPoint));
+            img.tls_entry.SizeOfImage = img.nt.OptionalHeader.SizeOfImage;
+            img.tls_entry.TimeDateStamp = img.nt.FileHeader.TimeDateStamp;
+        }
         if (@sizeOf(usize) == 8) {
             @as(st.FnStdCallLdrpHandleTlsData, @ptrFromInt(tls_ldr))(img.tls_entry);
         } else {
@@ -220,9 +259,10 @@ inline fn runPE(apis: *ApiAddr, inst: []u8, wipe_header: bool) i32 {
         return -2;
     };
     copyImage(&img);
-    applyRelocations(&img);
+    if (!applyRelocations(&img)) return -3;
     resolveImports(&img);
     protectSections(&img);
+    flushCode(&img);
     installTls(&img);
     return callEntry(&img, wipe_header);
 }
@@ -253,10 +293,17 @@ const ApiAddr = struct {
         flProtect: windows.DWORD,
         lpflOldProtect: *windows.DWORD,
     ) callconv(windows.WINAPI) windows.DWORD = null,
-
     ExitProcess: ?*const fn (
         nExitCode: windows.LONG,
     ) callconv(windows.WINAPI) noreturn = null,
+};
+
+const FlushApi = struct {
+    FlushInstructionCache: ?*const fn (
+        hProcess: windows.HANDLE,
+        lpBaseAddress: *const anyopaque,
+        dwSize: usize,
+    ) callconv(windows.WINAPI) windows.BOOL = null,
 };
 
 pub fn rva2va(comptime T: type, base: *const anyopaque, rva: usize) T {

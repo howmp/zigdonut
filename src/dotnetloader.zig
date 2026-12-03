@@ -1,4 +1,4 @@
-//! In-memory .NET assembly loader for Windows (x86 / x86_64).
+//! In-memory .NET assembly loader for Windows (x86 / x86_64 / ARM64).
 //!
 //! Port of donut's loader/inmem_dotnet.c, including the fixes from
 //! donut_ollvm: runtime candidate fallback, default AppDomain, host command
@@ -561,7 +561,7 @@ inline fn runBlob(api: *const Api, blob: []u8) u32 {
 }
 
 /// Decrypt + decompress + run a zigdonut-style shellcode payload.
-/// `data` points at `rlen` (the pop rcx/ecx already happened).
+/// `data` points at `rlen`; x86/x64 used the pop trampoline, ARM64 uses x0.
 pub export fn go(data: [*c]u8) callconv(.C) u32 {
     var api: Api = .{};
     if (!peb.resolve(Api, &api)) return 1;

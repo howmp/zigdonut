@@ -5,11 +5,12 @@
 
 const std = @import("std");
 
-pub const Arch = enum { x86, x64 };
+pub const Arch = enum { x86, x64, arm64 };
 
 pub const Options = struct {
     wipe_header: bool = false,
     arch: Arch = .x64,
+    arch_set: bool = false,
     cls: []const u8 = "",
     method: []const u8 = "",
     args: []const u8 = "",
@@ -25,7 +26,7 @@ pub const ParseError = error{
     MissingValue,
     /// Option name is not recognized.
     UnknownOption,
-    /// -a value is neither x86 nor x64.
+    /// -a value is not x86, x64, or arm64.
     BadArch,
     /// Exactly two positional arguments (infile, outfile) are required.
     PositionalCount,
@@ -69,9 +70,12 @@ pub fn parse(argv: []const [*:0]const u8) ParseError!Options {
                     opts.arch = .x86;
                 } else if (std.mem.eql(u8, v, "x64")) {
                     opts.arch = .x64;
+                } else if (std.mem.eql(u8, v, "arm64")) {
+                    opts.arch = .arm64;
                 } else {
                     return error.BadArch;
                 }
+                opts.arch_set = true;
             } else if (std.mem.eql(u8, a, "-c")) {
                 opts.cls = v;
             } else if (std.mem.eql(u8, a, "-m")) {

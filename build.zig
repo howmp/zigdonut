@@ -9,15 +9,19 @@ comptime {
 
 const ArchSpec = struct {
     cpu: std.Target.Cpu.Arch,
-    /// Project-wide arch name: "x86" / "x86_64".
+    /// Project-wide arch name: "x86" / "x86_64" / "aarch64".
     name: []const u8,
-    /// Artifact name suffix: "32" / "64".
+    /// Artifact name suffix: "32" / "64" / "arm64".
     bits: []const u8,
 };
 
 const windows_arches = [_]ArchSpec{
     .{ .cpu = .x86, .name = "x86", .bits = "32" },
     .{ .cpu = .x86_64, .name = "x86_64", .bits = "64" },
+};
+
+const windows_loader_arches = windows_arches ++ [_]ArchSpec{
+    .{ .cpu = .aarch64, .name = "aarch64", .bits = "arm64" },
 };
 
 pub fn build(b: *std.Build) void {
@@ -31,14 +35,14 @@ pub fn build(b: *std.Build) void {
 
     // peloaders for gen shellcode
     const peloaders_step = b.step("peloaders", "Build and ReleaseSmall peloaders dll and shellcode");
-    for (windows_arches) |a| {
-        addShellcodeLoader(b, peloaders_step, b.fmt("peloader-{s}", .{a.name}), "src/peloader.zig", b.fmt("src/bin/peloader{s}.sc", .{a.bits}), resolveTarget(b, a.cpu, .windows, .msvc));
+    for (windows_loader_arches) |a| {
+        addShellcodeLoader(b, peloaders_step, b.fmt("peloader-{s}", .{a.name}), "src/peloader.zig", b.fmt("src/bin/peloader{s}.sc", .{a.bits}), resolveWindowsTarget(b, a));
     }
 
     // dotnetloaders for gen shellcode
     const dotnetloaders_step = b.step("dotnetloaders", "Build and ReleaseSmall dotnetloaders dll and shellcode");
-    for (windows_arches) |a| {
-        addShellcodeLoader(b, dotnetloaders_step, b.fmt("dotnetloader-{s}", .{a.name}), "src/dotnetloader.zig", b.fmt("src/bin/dotnetloader{s}.sc", .{a.bits}), resolveTarget(b, a.cpu, .windows, .msvc));
+    for (windows_loader_arches) |a| {
+        addShellcodeLoader(b, dotnetloaders_step, b.fmt("dotnetloader-{s}", .{a.name}), "src/dotnetloader.zig", b.fmt("src/bin/dotnetloader{s}.sc", .{a.bits}), resolveWindowsTarget(b, a));
     }
 
     // elfloaders for gen shellcode (x86_64-linux only)
@@ -98,7 +102,7 @@ pub fn build(b: *std.Build) void {
         gen.root_module.unwind_tables = false;
         addWire(b, &gen.root_module);
         addApultra(gen);
-        // Both generators embed all five .sc files, including the ELF loader.
+        // Both generators embed every PE/.NET loader plus the ELF loader.
         gen.step.dependOn(peloaders_step);
         gen.step.dependOn(elfloaders_step);
         gen.step.dependOn(dotnetloaders_step);
@@ -111,6 +115,23 @@ pub fn build(b: *std.Build) void {
             .name = "zigdonut",
             .root_source_file = b.path("src/generator.zig"),
             .target = resolveTarget(b, .x86_64, .linux, .musl),
+            .optimize = .ReleaseSmall,
+        });
+        gen.root_module.unwind_tables = false;
+        addWire(b, &gen.root_module);
+        addApultra(gen);
+        gen.step.dependOn(peloaders_step);
+        gen.step.dependOn(elfloaders_step);
+        gen.step.dependOn(dotnetloaders_step);
+        b.installArtifact(gen);
+    }
+
+    // zigdonut for aarch64-windows-gnu
+    {
+        const gen = b.addExecutable(.{
+            .name = "zigdonut-arm64",
+            .root_source_file = b.path("src/generator.zig"),
+            .target = resolveTarget(b, .aarch64, .windows, .gnu),
             .optimize = .ReleaseSmall,
         });
         gen.root_module.unwind_tables = false;
@@ -139,6 +160,7 @@ pub fn build(b: *std.Build) void {
     const test_unit_step = b.step("test-unit", "Run host unit tests");
     addUnitTest(b, test_unit_step, "test/unit/struct_test.zig", unit_target, false);
     addUnitTest(b, test_unit_step, "test/unit/dotnetabi_test.zig", unit_target, false);
+    addUnitTest(b, test_unit_step, "test/unit/arm64reloc_test.zig", unit_target, false);
     addUnitTest(b, test_unit_step, "test/unit/args_test.zig", unit_target, false);
     addUnitTest(b, test_unit_step, "test/unit/dotnetblob_test.zig", unit_target, false);
     addUnitTest(b, test_unit_step, "test/unit/envelope_test.zig", unit_target, false);
@@ -147,12 +169,12 @@ pub fn build(b: *std.Build) void {
 
     const test_static_step = b.step("test-static", "Check carved shellcode, relocations and imports");
 
-    // Compile-only ABI checks for the 32-bit and 64-bit Windows layouts.
-    for (windows_arches) |a| {
+    // Compile-only ABI checks for the x86, x64, and ARM64 Windows layouts.
+    for (windows_loader_arches) |a| {
         const abi_obj = b.addObject(.{
             .name = b.fmt("abi-check-{s}", .{a.name}),
             .root_source_file = b.path("test/unit/abi_check.zig"),
-            .target = resolveTarget(b, a.cpu, .windows, .gnu),
+            .target = resolveWindowsTarget(b, a),
             .optimize = .Debug,
         });
         addSrcImports(b, &abi_obj.root_module);
@@ -170,8 +192,10 @@ pub fn build(b: *std.Build) void {
     inline for ([_][2][]const u8{
         .{ "dotnetloader-x86.dll", "src/bin/dotnetloader32.sc" },
         .{ "dotnetloader-x86_64.dll", "src/bin/dotnetloader64.sc" },
+        .{ "dotnetloader-aarch64.dll", "src/bin/dotnetloaderarm64.sc" },
         .{ "peloader-x86.dll", "src/bin/peloader32.sc" },
         .{ "peloader-x86_64.dll", "src/bin/peloader64.sc" },
+        .{ "peloader-aarch64.dll", "src/bin/peloaderarm64.sc" },
     }) |pair| {
         check_run.addArg(b.getInstallPath(.bin, pair[0]));
         check_run.addArg(b.pathFromRoot(pair[1]));
@@ -228,7 +252,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const runners_step = b.step("runners", "Build Windows shellcode test runners");
-    for (windows_arches) |a| {
+    for (windows_loader_arches) |a| {
         const runner = b.addExecutable(.{
             .name = b.fmt("runner{s}", .{a.bits}),
             .target = resolveTarget(b, a.cpu, .windows, .gnu),
@@ -261,9 +285,29 @@ pub fn build(b: *std.Build) void {
         addSkip(b, test_win_step, "SKIP: test-win requires a Windows host", is_windows);
     }
 
+    const test_win_arm64_step = b.step("test-win-arm64", "Run native Windows ARM64 TLS and relocation tests");
+    if (is_windows and b.host.result.cpu.arch == .aarch64) {
+        const arm_run = b.addSystemCommand(&.{ "pwsh", "-NoProfile", "-File" });
+        arm_run.addArg(b.pathFromRoot("test/scripts/run_windows_arm64.ps1"));
+        arm_run.addArg("-Generator");
+        arm_run.addArg(b.getInstallPath(.bin, "zigdonut-arm64.exe"));
+        arm_run.addArg("-Runner");
+        arm_run.addArg(b.getInstallPath(.bin, "runnerarm64.exe"));
+        arm_run.addArg("-Root");
+        arm_run.addArg(b.pathFromRoot("."));
+        arm_run.addArg("-OutDir");
+        arm_run.addArg(b.pathFromRoot("zig-cache/test/win-arm64"));
+        arm_run.step.dependOn(b.getInstallStep());
+        arm_run.step.dependOn(runners_step);
+        test_win_arm64_step.dependOn(&arm_run.step);
+    } else {
+        addSkip(b, test_win_arm64_step, "SKIP: test-win-arm64 requires a Windows ARM64 host", is_windows);
+    }
+
     const test_all_step = b.step("test-all", "Run test and test-win");
     test_all_step.dependOn(test_step);
     test_all_step.dependOn(test_win_step);
+    test_all_step.dependOn(test_win_arm64_step);
 }
 
 /// Resolve a cross-compilation target from a CPU arch and OS/ABI pair.
@@ -278,6 +322,11 @@ fn resolveTarget(
         .os_tag = os_tag,
         .abi = abi,
     });
+}
+
+fn resolveWindowsTarget(b: *std.Build, arch: ArchSpec) std.Build.ResolvedTarget {
+    const abi: std.Target.Abi = if (arch.cpu == .aarch64) .gnu else .msvc;
+    return resolveTarget(b, arch.cpu, .windows, abi);
 }
 
 /// Windows debug harness: links a loader source module directly.
@@ -355,7 +404,7 @@ fn addWire(b: *std.Build, module: *std.Build.Module) void {
 fn addSrcImports(b: *std.Build, module: *std.Build.Module) void {
     const wire = b.createModule(.{ .root_source_file = b.path("src/wire.zig") });
     module.addImport("wire", wire);
-    inline for (.{ "args", "depack", "dotnetabi", "dotnetblob", "elf", "envelope", "netpe", "pe" }) |name| {
+    inline for (.{ "args", "arm64reloc", "depack", "dotnetabi", "dotnetblob", "elf", "envelope", "netpe", "pe" }) |name| {
         const m = b.createModule(.{ .root_source_file = b.path("src/" ++ name ++ ".zig") });
         m.addImport("wire", wire);
         module.addImport(name, m);
@@ -396,7 +445,8 @@ fn genShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror!vo
     _ = prog_node;
     const c: *GenShellCode = @fieldParentPtr("step", step);
     const allocator = step.owner.allocator;
-    const is64 = c.install.artifact.root_module.resolved_target.?.result.cpu.arch == .x86_64;
+    const cpu_arch = c.install.artifact.root_module.resolved_target.?.result.cpu.arch;
+    const is64 = cpu_arch == .x86_64 or cpu_arch == .aarch64;
 
     const inst_path = c.install.artifact.getEmittedBin().getPath2(step.owner, step);
     const inst = std.fs.cwd().readFileAllocOptions(allocator, inst_path, 1024 * 64, null, 16, null) catch |err| {

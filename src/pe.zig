@@ -201,6 +201,10 @@ pub const IMAGE_RELOC = packed struct(u16) {
 };
 pub const IMAGE_REL_BASED_DIR64: u6 = 10;
 pub const IMAGE_REL_BASED_HIGHLOW: u6 = 3;
+pub const IMAGE_REL_BASED_ARM64_PAGEBASE_REL21: u6 = 4;
+pub const IMAGE_REL_BASED_ARM64_REL21: u6 = 5;
+pub const IMAGE_REL_BASED_ARM64_PAGEOFFSET_12A: u6 = 6;
+pub const IMAGE_REL_BASED_ARM64_PAGEOFFSET_12L: u6 = 7;
 pub const IMAGE_REL_TYPE = if (@sizeOf(usize) == 4) IMAGE_REL_BASED_HIGHLOW else IMAGE_REL_BASED_DIR64;
 
 pub const IMAGE_IMPORT_DESCRIPTOR = extern struct {
@@ -246,6 +250,9 @@ pub const IMAGE_IMPORT_BY_NAME = extern struct {
 
 pub const IMAGE_FILE_RELOCS_STRIPPED = 0x0001;
 pub const IMAGE_FILE_DLL = 0x2000;
+pub const IMAGE_FILE_MACHINE_I386: windows.WORD = 0x014C;
+pub const IMAGE_FILE_MACHINE_AMD64: windows.WORD = 0x8664;
+pub const IMAGE_FILE_MACHINE_ARM64: windows.WORD = 0xAA64;
 
 pub const IMAGE_SCN_MEM_EXECUTE = 0x20000000;
 pub const IMAGE_SCN_MEM_WRITE = 0x80000000;

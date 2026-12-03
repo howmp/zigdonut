@@ -65,11 +65,12 @@ test/
 
 - `struct_test.zig`：PE/ELF 结构体大小与字段偏移。
 - `dotnetabi_test.zig` / `abi_check.zig`：x86/x64 `VARIANT`、`SAFEARRAY`、
-  `GUID` 布局；x86 版本以 `-target x86-windows-gnu` 编译期检查。
+  `GUID` 布局；x86/x64/ARM64 以交叉编译对象检查。
+- `arm64reloc_test.zig`：ARM64 ADRP/ADR/ADD/LDR base relocation 指令修补。
 - `args_test.zig`：生成器 CLI 默认值、选项、缺值、未知选项、位置参数。
 - `dotnetblob_test.zig`：blob 写/解析往返、args 0/8100/8101、名称 255/256、
-  截断、错误 magic/version/type、runtime 候选顺序。
-- `envelope_test.zig`：PE x86/x64、ELF 信封偏移、wipe、loader 尾部、
+  截断、超长 assembly 长度、错误 magic/version/type、runtime 候选顺序。
+- `envelope_test.zig`：PE x86/x64/ARM64、ELF 信封偏移、wipe、loader 尾部、
   损坏信封错误。
 - `netpe_test.zig`：合成 PE32/PE32+、COM/BSJB、RVA 在 headers/越界、
   mixed-mode、坏头、runtime 截断。
@@ -78,7 +79,7 @@ test/
 
 ### 静态检查
 
-`check_shellcode` 对四个 DLL 的 `go..goEnd` 执行：
+`check_shellcode` 对六个 DLL 的 `go..goEnd` 执行：
 
 1. 与 `src/bin/*.sc` 逐字节比较；
 2. 范围内不得有基址重定位；
@@ -94,7 +95,9 @@ Linux 上还会调用 `objdump -d`，检查 `[go, goEnd)` 内的 RIP-relative
 Linux（`run_linux.sh`）：
 
 - PE64/PE32/`-w` → `peloader32/64.sc`，解包后与输入逐字节一致；
-- `test_elf` → `elfloader64.sc`；
+- Zig 交叉编译 ARM64 PE/.NET → `peloaderarm64.sc` / `dotnetloaderarm64.sc`，生成并检查 ARM64 envelope；
+- PE/ELF 生成阶段结构校验，以及不可压缩输入拒绝；
+- `test_elf` → `elfloader64.sc`，并覆盖 600 个参数；
 - CLI 错误路径：缺文件 2、随机文件/ET_EXEC/ mixed-mode 3、8101 参数 1；
 - .NET EXE/DLL/blob 字段、`-a x86`、`-p`、`-r`、`-d`、名称边界；
 - `elfscloader` 执行后断言 `argc`/`argv`/`cwd=/tmp`/`AT_PAGESZ`/`AT_NULL`，
@@ -119,6 +122,12 @@ Windows 7（`run_win7.sh`，经 `winremote` 远程执行）：
   （`COMPLUS_InstallRoot`），用完删除；`ZIGDONUT_CLR_INSTALL_ROOT` 可显式
   覆盖，适合自备隔离 CLR 根；两种情况都不需要改注册表；
 - `run_windows.ps1` 兼容 Windows 7 自带的 PowerShell 2.0。
+
+Windows ARM64（`run_windows_arm64.ps1`，GitHub `windows-11-arm` runner）：
+
+- 原生 ARM64 编译静态 TLS fixture；
+- 用 `zigdonut-arm64.exe` 生成 ARM64 shellcode；
+- 用 `runnerarm64.exe` 执行，并断言 TLS 初值和重定位后的运行结果。
 
 ## 环境缺失时的行为
 
@@ -146,3 +155,5 @@ Windows 7（`run_win7.sh`，经 `winremote` 远程执行）：
   后续可增加带边界的包装。
 - `.sc` 使用随机 XOR key，测试比较解包后的 payload，不直接 diff 整个 `.sc`。
 - shellcode 可能被 AV/EDR 拦截；Windows 测试机需给工作目录加排除项。
+- ARM64 loader 由 Linux CI 交叉编译并做静态检查，同时由 GitHub Actions 的
+  `windows-11-arm` runner 做原生执行回归。

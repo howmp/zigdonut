@@ -7,6 +7,7 @@
 //!   --raw-out <path>          write the decompressed payload
 //!   --loader-file <path>      require the embedded loader to match this file
 //!   --expect-kind pe|elf
+//!   --expect-arch x86|x64|arm64
 //!   --expect-wipe 0|1
 //!   --expect-type 1|2
 //!   --expect-runtime <s>
@@ -28,6 +29,7 @@ const Options = struct {
     raw_out: ?[]const u8 = null,
     loader_file: ?[]const u8 = null,
     expect_kind: ?env.Kind = null,
+    expect_arch: ?env.Arch = null,
     expect_wipe: ?u8 = null,
     expect_type: ?u32 = null,
     expect_runtime: ?[]const u8 = null,
@@ -46,7 +48,7 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
 fn usage() noreturn {
     std.debug.print(
         \\usage: inspect_sc <file.sc> [--raw-out <path>] [--loader-file <path>]
-        \\       [--expect-kind pe|elf] [--expect-wipe 0|1] [--expect-type 1|2]
+        \\       [--expect-kind pe|elf] [--expect-arch x86|x64|arm64] [--expect-wipe 0|1] [--expect-type 1|2]
         \\       [--expect-runtime <s>] [--expect-domain <s>] [--expect-class <s>]
         \\       [--expect-method <s>] [--expect-args-len <n>] [--expect-asm-len <n>]
         \\
@@ -76,6 +78,15 @@ fn parseArgs() Options {
                 opts.expect_kind = .pe;
             } else if (std.mem.eql(u8, v, "elf")) {
                 opts.expect_kind = .elf;
+            } else usage();
+        } else if (std.mem.eql(u8, a, "--expect-arch")) {
+            const v = needValue(args, &i);
+            if (std.mem.eql(u8, v, "x86")) {
+                opts.expect_arch = .x86;
+            } else if (std.mem.eql(u8, v, "x64")) {
+                opts.expect_arch = .x64;
+            } else if (std.mem.eql(u8, v, "arm64")) {
+                opts.expect_arch = .arm64;
             } else usage();
         } else if (std.mem.eql(u8, a, "--expect-wipe")) {
             const v = needValue(args, &i);
@@ -134,6 +145,9 @@ pub fn main() !void {
     if (opts.expect_kind) |kind| {
         if (kind != parsed.kind) fail("kind: expected {s}, got {s}", .{ @tagName(kind), @tagName(parsed.kind) });
     }
+    if (opts.expect_arch) |arch| {
+        if (arch != parsed.arch) fail("arch: expected {s}, got {s}", .{ @tagName(arch), @tagName(parsed.arch) });
+    }
     if (opts.expect_wipe) |wipe| {
         const actual = parsed.wipe orelse fail("wipe: ELF envelopes have no wipe flag", .{});
         if (wipe != actual) fail("wipe: expected {d}, got {d}", .{ wipe, actual });
@@ -166,7 +180,7 @@ pub fn main() !void {
     const stdout = std.io.getStdOut().writer();
     try stdout.print("kind={s} arch={s} wipe={s} rlen={d} packlen={d} loader_len={d}\n", .{
         @tagName(parsed.kind),
-        if (parsed.is64) "x64" else "x86",
+        @tagName(parsed.arch),
         if (parsed.wipe) |w| if (w != 0) "1" else "0" else "-",
         parsed.rawlen,
         parsed.packlen,

@@ -2,9 +2,9 @@ const std = @import("std");
 const cli = @import("args.zig");
 const dotnetblob = @import("dotnetblob.zig");
 const envelope = @import("envelope.zig");
-const pe = @import("pe.zig");
-const elf = @import("elf.zig");
 const netpe = @import("netpe.zig");
+const pe = @import("pe.zig");
+const validate = @import("validate.zig");
 const c = @cImport({
     @cInclude("shrink.h");
     @cInclude("expand.h");
@@ -21,7 +21,7 @@ fn usage() void {
         \\
         \\options:
         \\  -w                 wipe PE header (unmanaged PE)
-        \\  -a x86|x64         target arch for .NET shellcode (default x64)
+        \\  -a x86|x64|arm64   target arch for .NET shellcode (default x64, ARM64 inferred)
         \\  -c <class>         .NET DLL class name
         \\  -m <method>        .NET DLL static method name
         \\  -p <args>          command line passed to Main/method (max 8100)
@@ -34,7 +34,7 @@ fn usage() void {
 
 const Format = union(enum) {
     dotnet: netpe.DotnetInfo,
-    pe: bool,
+    pe: validate.PeKind,
     elf,
 };
 
@@ -43,11 +43,18 @@ fn classify(data: []const u8) !Format {
         error.NotPE => null,
         else => return error.InvalidPE,
     };
-    if (maybe_dotnet) |info| return .{ .dotnet = info };
+    if (maybe_dotnet) |info| {
+        try validate.managedPe(info.machine, info.is_pe32_plus);
+        return .{ .dotnet = info };
+    }
 
-    if (is64PE(data) catch null) |is64| return .{ .pe = is64 };
+    const maybe_pe: ?validate.PeKind = validate.nativePeKind(data) catch |err| switch (err) {
+        error.NotPE => null,
+        else => return err,
+    };
+    if (maybe_pe) |kind| return .{ .pe = kind };
 
-    try is64DynElf(data);
+    try validate.validateElf(data);
     return .elf;
 }
 
@@ -103,9 +110,9 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
             }
             break :blk writeDotnetShellCode(data, info, &opts);
         },
-        .pe => |is64| blk: {
-            std.debug.print("is64 {}\n", .{is64});
-            break :blk writePeShellCode(data, is64, &opts);
+        .pe => |kind| blk: {
+            std.debug.print("pe arch: {s}\n", .{@tagName(kind)});
+            break :blk writePeShellCode(data, kind, &opts);
         },
         .elf => blk: {
             std.debug.print("is 64 Dyn ELF\n", .{});
@@ -114,6 +121,10 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
     };
 
     result catch |err| {
+        if (err == error.NotCompressible) {
+            std.debug.print("skip {s}: payload is not compressible\n", .{opts.infile});
+            return 5;
+        }
         std.debug.print("write file: {s} error: {s}\n", .{ opts.outfile, @errorName(err) });
         return 4;
     };
@@ -121,42 +132,41 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
     return 0;
 }
 
-fn is64PE(data: []const u8) !bool {
-    if (data.len < @sizeOf(pe.IMAGE_DOS_HEADER)) return error.NotPE;
-    const dos: *const pe.IMAGE_DOS_HEADER = @ptrCast(@alignCast(data.ptr));
-    if (dos.e_magic != 0x5A4D) return error.NotPE;
-
-    const nt_off: usize = @intCast(@as(u32, @bitCast(dos.e_lfanew)));
-    if (nt_off + @sizeOf(pe.IMAGE_NT_HEADERS) > data.len) return error.NotPE;
-    const nt: *const pe.IMAGE_NT_HEADERS = @ptrFromInt(@intFromPtr(data.ptr) + nt_off);
-    if (nt.Signature != 0x00004550) return error.NotPE;
-
-    return nt.FileHeader.Machine == 0x8664;
-}
-
-fn is64DynElf(data: []const u8) !void {
-    if (data.len < @sizeOf(elf.Elf64_Ehdr)) return error.NotELF;
-    const eh: *const elf.Elf64_Ehdr = @ptrCast(@alignCast(data.ptr));
-    if (!std.mem.eql(u8, eh.e_ident[0..elf.SELFMAG], elf.ELFMAG)) return error.NotELF;
-    if (eh.e_ident[elf.EI_CLASS] != elf.ELFCLASS64) return error.NotELFCLASS64;
-    if (eh.e_ident[elf.EI_DATA] != elf.ELFDATA2LSB) return error.ELFDATA2LSB;
-    if (eh.e_type != elf.ET_DYN) return error.NotDYN;
-    if (eh.e_machine != elf.EM_X86_64) return error.NotX86_64;
-}
-
 const peloader32 = @embedFile("bin/peloader32.sc");
 const peloader64 = @embedFile("bin/peloader64.sc");
+const peloaderArm64 = @embedFile("bin/peloaderarm64.sc");
 const elfloader64 = @embedFile("bin/elfloader64.sc");
 const dotnetloader32 = @embedFile("bin/dotnetloader32.sc");
 const dotnetloader64 = @embedFile("bin/dotnetloader64.sc");
+const dotnetloaderArm64 = @embedFile("bin/dotnetloaderarm64.sc");
 
-fn writePeShellCode(data: []const u8, is64: bool, opts: *const cli.Options) !void {
-    const loader_sc = if (is64) peloader64 else peloader32;
-    try writePacked(.pe, data, opts.outfile, loader_sc, is64, opts.wipe_header);
+fn peArch(kind: validate.PeKind) envelope.Arch {
+    return switch (kind) {
+        .x86 => .x86,
+        .x64 => .x64,
+        .arm64 => .arm64,
+    };
+}
+
+fn cliArch(arch: cli.Arch) envelope.Arch {
+    return switch (arch) {
+        .x86 => .x86,
+        .x64 => .x64,
+        .arm64 => .arm64,
+    };
+}
+
+fn writePeShellCode(data: []const u8, kind: validate.PeKind, opts: *const cli.Options) !void {
+    const loader_sc = switch (kind) {
+        .x86 => peloader32,
+        .x64 => peloader64,
+        .arm64 => peloaderArm64,
+    };
+    try writePacked(.pe, data, opts.outfile, loader_sc, peArch(kind), opts.wipe_header);
 }
 
 fn writeElfShellCode(data: []const u8, opts: *const cli.Options) !void {
-    try writePacked(.elf, data, opts.outfile, elfloader64, true, false);
+    try writePacked(.elf, data, opts.outfile, elfloader64, .x64, false);
 }
 
 fn writeDotnetShellCode(data: []const u8, info: netpe.DotnetInfo, opts: *const cli.Options) !void {
@@ -167,8 +177,15 @@ fn writeDotnetShellCode(data: []const u8, info: netpe.DotnetInfo, opts: *const c
     else
         "v4.0.30319";
 
-    if (info.is_pe32_plus and opts.arch == .x86) {
+    const selected_arch: cli.Arch = if (!opts.arch_set and info.machine == pe.IMAGE_FILE_MACHINE_ARM64) .arm64 else opts.arch;
+    if (info.is_pe32_plus and selected_arch == .x86) {
         std.debug.print("warning: PE32+ assembly with -a x86; the CLR may reject it\n", .{});
+    }
+    if (info.machine == pe.IMAGE_FILE_MACHINE_AMD64 and selected_arch == .arm64) {
+        std.debug.print("warning: AMD64 assembly with ARM64 loader; the CLR may reject it\n", .{});
+    }
+    if (info.machine == pe.IMAGE_FILE_MACHINE_ARM64 and selected_arch != .arm64) {
+        std.debug.print("warning: ARM64 assembly with non-ARM64 loader; the CLR may reject it\n", .{});
     }
 
     const typ: u32 = if (info.is_dll) dotnetblob.type_dll else dotnetblob.type_exe;
@@ -195,35 +212,40 @@ fn writeDotnetShellCode(data: []const u8, info: netpe.DotnetInfo, opts: *const c
         std.debug.print("-w is ignored for .NET assemblies\n", .{});
     }
 
-    const is64 = opts.arch == .x64;
-    const loader_sc = if (is64) dotnetloader64 else dotnetloader32;
-    try writePacked(.pe, blob, opts.outfile, loader_sc, is64, false);
+    const loader_sc = switch (selected_arch) {
+        .x86 => dotnetloader32,
+        .x64 => dotnetloader64,
+        .arm64 => dotnetloaderArm64,
+    };
+    try writePacked(.pe, blob, opts.outfile, loader_sc, cliArch(selected_arch), false);
 }
 
-/// Compress `data` and write the shared "call + payload + pop + loader"
-/// envelope. The payload is XORed in place by `envelope.encode`.
+/// Compress `data` and write the shared architecture-specific entry stub,
+/// payload, and loader envelope. The payload is XORed in place by
+/// `envelope.encode`.
 fn writePacked(
     kind: envelope.Kind,
     data: []const u8,
     outpath: []const u8,
     loader_sc: []const u8,
-    is64: bool,
+    arch: envelope.Arch,
     wipe_header: bool,
 ) !void {
     std.debug.print("compress...\n", .{});
     const zipdata = try ap_compress(data);
     defer allocator.free(zipdata);
     std.debug.print("compressed({}%) {} -> {}\n", .{ zipdata.len * 100 / data.len, data.len, zipdata.len });
+    if (zipdata.len >= data.len) return error.NotCompressible;
 
     var key: [envelope.key_len]u8 = undefined;
     std.posix.getrandom(&key) catch unreachable;
     std.debug.print("key: {s}\n", .{std.fmt.fmtSliceHexLower(&key)});
 
-    const total = envelope.encodedLen(kind, zipdata.len, loader_sc.len, is64);
+    const total = envelope.encodedLen(kind, zipdata.len, loader_sc.len, arch);
     const out = try allocator.alloc(u8, total);
     defer allocator.free(out);
 
-    const sc = try envelope.encode(out, kind, data.len, zipdata, &key, wipe_header, loader_sc, is64);
+    const sc = try envelope.encode(out, kind, data.len, zipdata, &key, wipe_header, loader_sc, arch);
     try writeFile(outpath, sc);
 }
 

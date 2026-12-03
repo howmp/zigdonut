@@ -1,5 +1,6 @@
 const std = @import("std");
 const env = @import("envelope");
+const wire = @import("wire");
 
 const allocator = std.testing.allocator;
 
@@ -16,22 +17,22 @@ fn makeKey(byte: u8) [env.key_len]u8 {
     return key;
 }
 
-fn encodeCase(kind: env.Kind, is64: bool, wipe: bool, rawlen: usize, payload: []const u8, loader: []const u8) ![]u8 {
+fn encodeCase(kind: env.Kind, arch: env.Arch, wipe: bool, rawlen: usize, payload: []const u8, loader: []const u8) ![]u8 {
     var key = makeKey(0x11);
     const payload_copy = try allocator.dupe(u8, payload);
     defer allocator.free(payload_copy);
 
-    const total = env.encodedLen(kind, payload.len, loader.len, is64);
+    const total = env.encodedLen(kind, payload.len, loader.len, arch);
     const buf = try allocator.alloc(u8, total);
     errdefer allocator.free(buf);
-    _ = try env.encode(buf, kind, rawlen, payload_copy, &key, wipe, loader, is64);
+    _ = try env.encode(buf, kind, rawlen, payload_copy, &key, wipe, loader, arch);
     return buf;
 }
 
 test "PE x64 envelope layout and round-trip" {
     const payload = [_]u8{ 1, 2, 3 };
     const loader = [_]u8{ 0xAA, 0xBB };
-    const sc = try encodeCase(.pe, true, false, 0x1000, &payload, &loader);
+    const sc = try encodeCase(.pe, .x64, false, 0x1000, &payload, &loader);
     defer allocator.free(sc);
 
     try std.testing.expectEqual(@as(usize, 142 + payload.len + 1 + loader.len), sc.len);
@@ -47,7 +48,7 @@ test "PE x64 envelope layout and round-trip" {
 
     const parsed = try env.parse(sc);
     try std.testing.expectEqual(env.Kind.pe, parsed.kind);
-    try std.testing.expect(parsed.is64);
+    try std.testing.expectEqual(env.Arch.x64, parsed.arch);
     try std.testing.expectEqual(@as(usize, 0x1000), parsed.rawlen);
     try std.testing.expectEqual(payload.len, parsed.packlen);
     try std.testing.expectEqual(@as(u8, 0), parsed.wipe.?);
@@ -61,7 +62,7 @@ test "PE x64 envelope layout and round-trip" {
 test "PE x86 envelope has pop edx / push ecx / push edx trailer" {
     const payload = [_]u8{ 9, 8, 7, 6 };
     const loader = [_]u8{0xCC};
-    const sc = try encodeCase(.pe, false, true, 0x2000, &payload, &loader);
+    const sc = try encodeCase(.pe, .x86, true, 0x2000, &payload, &loader);
     defer allocator.free(sc);
 
     const trailer = 142 + payload.len;
@@ -73,7 +74,7 @@ test "PE x86 envelope has pop edx / push ecx / push edx trailer" {
 
     const parsed = try env.parse(sc);
     try std.testing.expectEqual(env.Kind.pe, parsed.kind);
-    try std.testing.expect(!parsed.is64);
+    try std.testing.expectEqual(env.Arch.x86, parsed.arch);
     try std.testing.expectEqual(@as(u8, 1), parsed.wipe.?);
     try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
 }
@@ -81,7 +82,7 @@ test "PE x86 envelope has pop edx / push ecx / push edx trailer" {
 test "ELF envelope layout and round-trip" {
     const payload = [_]u8{ 4, 5, 6 };
     const loader = [_]u8{ 0x41, 0x42, 0x43 };
-    const sc = try encodeCase(.elf, true, false, 0x3000, &payload, &loader);
+    const sc = try encodeCase(.elf, .x64, false, 0x3000, &payload, &loader);
     defer allocator.free(sc);
 
     try std.testing.expectEqual(@as(usize, 141 + payload.len + 2 + loader.len), sc.len);
@@ -95,7 +96,7 @@ test "ELF envelope layout and round-trip" {
 
     const parsed = try env.parse(sc);
     try std.testing.expectEqual(env.Kind.elf, parsed.kind);
-    try std.testing.expect(parsed.is64);
+    try std.testing.expectEqual(env.Arch.x64, parsed.arch);
     try std.testing.expectEqual(@as(?u8, null), parsed.wipe);
     try std.testing.expectEqual(@as(usize, 0x3000), parsed.rawlen);
     try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
@@ -109,24 +110,24 @@ test "encodedLen matches encode for common sizes" {
         defer allocator.free(payload);
         @memset(payload, 0x5A);
 
-        inline for (.{ true, false }) |is64| {
+        inline for (.{ env.Arch.x64, env.Arch.x86 }) |arch| {
             var key = makeKey(0);
-            const total = env.encodedLen(.pe, n, loader.len, is64);
+            const total = env.encodedLen(.pe, n, loader.len, arch);
             const buf = try allocator.alloc(u8, total);
             defer allocator.free(buf);
             const payload_copy = try allocator.dupe(u8, payload);
             defer allocator.free(payload_copy);
-            const sc = try env.encode(buf, .pe, n, payload_copy, &key, false, &loader, is64);
+            const sc = try env.encode(buf, .pe, n, payload_copy, &key, false, &loader, arch);
             try std.testing.expectEqual(total, sc.len);
         }
 
         var key = makeKey(0);
-        const elf_total = env.encodedLen(.elf, n, loader.len, true);
+        const elf_total = env.encodedLen(.elf, n, loader.len, .x64);
         const elf_buf = try allocator.alloc(u8, elf_total);
         defer allocator.free(elf_buf);
         const payload_copy = try allocator.dupe(u8, payload);
         defer allocator.free(payload_copy);
-        const elf_sc = try env.encode(elf_buf, .elf, n, payload_copy, &key, false, &loader, true);
+        const elf_sc = try env.encode(elf_buf, .elf, n, payload_copy, &key, false, &loader, .x64);
         try std.testing.expectEqual(elf_total, elf_sc.len);
     }
 }
@@ -134,7 +135,7 @@ test "encodedLen matches encode for common sizes" {
 test "parse rejects malformed envelopes" {
     const payload = [_]u8{ 1, 2, 3 };
     const loader = [_]u8{0xAA};
-    const sc = try encodeCase(.pe, true, false, 10, &payload, &loader);
+    const sc = try encodeCase(.pe, .x64, false, 10, &payload, &loader);
     defer allocator.free(sc);
 
     try std.testing.expectError(error.TooSmall, env.parse(sc[0..10]));
@@ -169,5 +170,29 @@ test "encode rejects a too-small output buffer" {
     var payload = [_]u8{1};
     var loader = [_]u8{2};
     var buf: [10]u8 = undefined;
-    try std.testing.expectError(error.BufferTooSmall, env.encode(&buf, .pe, 1, &payload, &key, false, &loader, true));
+    try std.testing.expectError(error.BufferTooSmall, env.encode(&buf, .pe, 1, &payload, &key, false, &loader, .x64));
+}
+
+test "ARM64 PE envelope uses adr/branch stub and aligned loader" {
+    const payload = [_]u8{ 1, 2, 3, 4, 5 };
+    const loader = [_]u8{ 0xAA, 0xBB, 0xCC };
+    const sc = try encodeCase(.pe, .arm64, true, 0x4000, &payload, &loader);
+    defer allocator.free(sc);
+
+    try std.testing.expectEqual(@as(u32, wire.arm64_adr_x0_info), rd32(sc, 0));
+    const loader_off = wire.pe_loader_offset(.arm64, payload.len);
+    const branch = rd32(sc, 4);
+    try std.testing.expectEqual(@as(u32, wire.arm64_branch_opcode), branch & 0xFC00_0000);
+    const branch_target = 4 + @as(usize, branch & 0x03FF_FFFF) * 4;
+    try std.testing.expectEqual(loader_off, branch_target);
+    try std.testing.expectEqual(@as(u32, 0x4000), rd32(sc, wire.arm64_info_off));
+    try std.testing.expectEqual(@as(u32, payload.len), rd32(sc, wire.arm64_info_off + 4));
+    try std.testing.expectEqual(@as(u8, 1), sc[wire.arm64_info_off + wire.wipe_off]);
+    try std.testing.expectEqualSlices(u8, &loader, sc[loader_off..]);
+
+    const parsed = try env.parse(sc);
+    try std.testing.expectEqual(env.Arch.arm64, parsed.arch);
+    try std.testing.expectEqual(payload.len, parsed.packlen);
+    try std.testing.expectEqual(@as(?u8, 1), parsed.wipe);
+    try std.testing.expectEqualSlices(u8, &loader, parsed.loader);
 }

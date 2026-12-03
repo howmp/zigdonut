@@ -9,9 +9,11 @@
 //! All helpers stay `inline`: the code is linked into the carved shellcode.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const windows = std.os.windows;
 const st = @import("pe.zig");
 const obf = @import("obf.zig");
+const arm64reloc = @import("arm64reloc.zig");
 
 pub const LoadLibraryA = *const fn (lpLibFileName: windows.LPCSTR) callconv(windows.WINAPI) windows.PVOID;
 
@@ -110,10 +112,62 @@ pub inline fn find(loadLibraryA: LoadLibraryA) usize {
     if (strpos == not_found) return not_found;
     const strptr = @intFromPtr(memory.ptr) + strpos;
 
-    return if (@sizeOf(usize) == 4)
-        findX86(memory, strptr)
-    else
-        findX64(memory, nt, strptr);
+    return switch (comptime builtin.cpu.arch) {
+        .x86 => findX86(memory, strptr),
+        .x86_64 => findX64(memory, nt, strptr),
+        .aarch64 => findArm64(memory, nt, strptr),
+        else => not_found,
+    };
+}
+
+inline fn readU32(memory: []const u8, pos: usize) u32 {
+    return @as(*align(1) const u32, @ptrCast(&memory[pos])).*;
+}
+
+inline fn arm64FunctionStart(nt: *const st.IMAGE_NT_HEADERS, code_addr: usize) usize {
+    if (nt.OptionalHeader.NumberOfRvaAndSizes <= 3) return not_found;
+    const dir = nt.OptionalHeader.DataDirectory[3];
+    if (dir.VirtualAddress == 0 or dir.Size < 8) return not_found;
+
+    const image_base = nt.OptionalHeader.ImageBase;
+    if (code_addr < image_base) return not_found;
+    const code_rva: u32 = @truncate(code_addr - image_base);
+    const entries: [*]const u8 = @ptrFromInt(image_base + dir.VirtualAddress);
+    const count = dir.Size / 8;
+    var best: u32 = 0;
+    var end: u32 = nt.OptionalHeader.SizeOfImage;
+    var found = false;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const begin = @as(*align(1) const u32, @ptrCast(entries + i * 8)).*;
+        if (begin > code_rva) {
+            end = begin;
+            break;
+        }
+        best = begin;
+        found = true;
+    }
+    if (!found or best >= nt.OptionalHeader.SizeOfImage or code_rva >= end) return not_found;
+    return @truncate(image_base + best);
+}
+
+inline fn findArm64(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, strptr: usize) usize {
+    var pos: usize = 0;
+    while (pos + 8 <= memory.len) : (pos += 4) {
+        const pc = @intFromPtr(memory.ptr) + pos;
+        const insn = readU32(memory, pos);
+        const adr = arm64reloc.adrTarget(insn, pc);
+        if (adr != 0 and adr == strptr) return arm64FunctionStart(nt, pc);
+
+        const page = arm64reloc.adrpPage(insn, pc);
+        if (page == 0) continue;
+        const add = readU32(memory, pos + 4);
+        const reg = insn & 0x1F;
+        if (reg != ((add >> 5) & 0x1F) or reg != (add & 0x1F)) continue;
+        const target = arm64reloc.addLo12Target(add, page);
+        if (target != 0 and target == strptr) return arm64FunctionStart(nt, pc);
+    }
+    return not_found;
 }
 
 inline fn findX86(memory: []const u8, strptr: usize) usize {

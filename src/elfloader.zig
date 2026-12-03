@@ -96,13 +96,19 @@ inline fn buildStack(
     // AT_RANDOM needs 16 bytes behind the frame.
     const random_data_size: usize = 16;
 
-    // 512 usize = 4096 bytes, minus the random block and alignment slack.
-    const max_buf = 512;
+    // 2048 usize = 16384 bytes, minus the random block and alignment slack.
+    const max_buf = 2048;
     const max_frame = max_buf * @sizeOf(usize) - random_data_size - 16;
 
     // argc + argv NULL + envp NULL + auxv pairs are fixed; envp is truncated.
-    const fixed_slots = 1 + (argc + 1) + 1 + auxv_pairs * 2;
-    const env_capacity = max_frame / @sizeOf(usize) -| fixed_slots;
+    const fixed_overhead = 1 + 1 + 1 + auxv_pairs * 2;
+    const max_slots = max_frame / @sizeOf(usize);
+    if (argc > max_slots - fixed_overhead) {
+        log.print("[x]too many argv entries: {}", .{argc});
+        sys_exit(8);
+    }
+    const fixed_slots = argc + fixed_overhead;
+    const env_capacity = max_slots - fixed_slots;
     const fit_envc = @min(envc, env_capacity);
     const frame_size = (fixed_slots + fit_envc) * @sizeOf(usize);
 

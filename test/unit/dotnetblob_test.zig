@@ -173,6 +173,19 @@ test "parse rejects bad magic, version, type, and trailing data" {
     try std.testing.expectError(error.LengthMismatch, blob.parse(trailing));
 }
 
+test "parse rejects an assembly length that would overflow a 32-bit offset" {
+    const encoded = try writeSample();
+    defer allocator.free(encoded);
+
+    const huge_len = try allocator.dupe(u8, encoded);
+    defer allocator.free(huge_len);
+    huge_len[12] = 0xFF;
+    huge_len[13] = 0xFF;
+    huge_len[14] = 0xFF;
+    huge_len[15] = 0xFF;
+    try std.testing.expectError(error.Truncated, blob.parse(huge_len));
+}
+
 test "write rejects invalid type" {
     const in = blob.Input{ .typ = 3, .assembly = "MZ" };
     var buf: [64]u8 = undefined;

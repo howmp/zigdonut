@@ -38,6 +38,7 @@ const Section = struct {
 const Pe = struct {
     data: []const u8,
     is64: bool,
+    is_arm64: bool,
     image_base: u64,
     size_image: u32,
     size_headers: u32,
@@ -63,6 +64,7 @@ fn parsePe(data: []const u8) PeError!Pe {
     if (rd32(data, nt) != 0x00004550) return error.InvalidPe;
 
     const num_sections = rd16(data, nt + 6);
+    const machine = rd16(data, nt + 4);
     const size_optional = rd16(data, nt + 20);
     const opt = nt + 24;
     if (opt + 2 > data.len) return error.InvalidPe;
@@ -80,6 +82,7 @@ fn parsePe(data: []const u8) PeError!Pe {
     return .{
         .data = data,
         .is64 = is64,
+        .is_arm64 = machine == 0xAA64,
         .image_base = if (is64) rd64(data, opt + 24) else rd32(data, opt + 28),
         .size_image = rd32(data, opt + 56),
         .size_headers = rd32(data, opt + 60),
@@ -200,7 +203,8 @@ fn checkRelocations(pe: Pe, go_rva: u32, end_rva: u32, dll_path: []const u8) !vo
 
 fn checkAbsolutePointers(pe: Pe, go_rva: u32, end_rva: u32, sc: []const u8, dll_path: []const u8) !void {
     var off: usize = 0;
-    while (off + 4 <= sc.len) : (off += 1) {
+    const step: usize = if (pe.is_arm64) 4 else 1;
+    while (off + 4 <= sc.len) : (off += step) {
         var value: u64 = rd32(sc, off);
         if (pe.is64) {
             if (off + 8 > sc.len) break;
@@ -225,6 +229,7 @@ fn checkAbsolutePointers(pe: Pe, go_rva: u32, end_rva: u32, sc: []const u8, dll_
 /// the carved range. Absolute references are covered by checkAbsolutePointers;
 /// this catches `lea rcx, [rip+disp]` style `.rdata` references.
 fn checkRipRelative(pe: Pe, go_rva: u32, end_rva: u32, dll_path: []const u8) !void {
+    if (pe.is_arm64) return;
     if (builtin.os.tag != .linux) return;
 
     var child = std.process.Child.init(&.{ "objdump", "-d", dll_path }, allocator);
@@ -276,6 +281,8 @@ fn checkRipRelative(pe: Pe, go_rva: u32, end_rva: u32, dll_path: []const u8) !vo
 /// goEnd (for example a non-inlined rd32) would be silently dropped from the
 /// shellcode and crash at runtime.
 fn checkDirectBranches(pe: Pe, go_rva: u32, end_rva: u32, sc: []const u8, dll_path: []const u8) !void {
+    if (pe.is_arm64) return checkArm64Branches(pe, go_rva, end_rva, sc, dll_path);
+
     var off: usize = 0;
     while (off < sc.len) : (off += 1) {
         const insn_rva = go_rva + @as(u32, @intCast(off));
@@ -303,6 +310,70 @@ fn checkDirectBranches(pe: Pe, go_rva: u32, end_rva: u32, sc: []const u8, dll_pa
             );
             return error.BranchOutside;
         }
+    }
+}
+
+inline fn signExtend(value: u32, bits: u5) i64 {
+    const shift: u5 = @intCast(32 - @as(u6, bits));
+    return @as(i64, @as(i32, @bitCast(value << shift))) >> shift;
+}
+
+fn checkArm64Branches(pe: Pe, go_rva: u32, end_rva: u32, sc: []const u8, dll_path: []const u8) !void {
+    var off: usize = 0;
+    while (off + 4 <= sc.len) : (off += 4) {
+        const insn = rd32(sc, off);
+        const insn_rva = @as(i64, go_rva) + @as(i64, @intCast(off));
+        if ((insn & 0x9F00_0000) == 0x9000_0000 and off + 8 <= sc.len) {
+            const add = rd32(sc, off + 4);
+            const reg = insn & 0x1F;
+            if (reg == ((add >> 5) & 0x1F) and reg == (add & 0x1F) and
+                (add & 0x7F80_0000) == 0x1100_0000)
+            {
+                const imm21 = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 3);
+                const page = (insn_rva & ~@as(i64, 0xFFF)) + (signExtend(imm21, 21) << 12);
+                const add_imm: i64 = (add >> 10) & 0xFFF;
+                const target = page + (if ((add & (1 << 22)) != 0) add_imm << 12 else add_imm);
+                if (target >= 0 and target < pe.size_image) {
+                    const target_rva: u32 = @intCast(target);
+                    if (target_rva < go_rva or target_rva >= end_rva) {
+                        std.debug.print(
+                            "FAIL: {s}: ARM64 ADRP+ADD at rva 0x{X} targets 0x{X}, outside carved range 0x{X}..0x{X}\n",
+                            .{ dll_path, @as(u32, @intCast(insn_rva)), target_rva, go_rva, end_rva },
+                        );
+                        return error.BranchOutside;
+                    }
+                }
+                off += 4;
+                continue;
+            }
+        }
+        var delta: i64 = 0;
+        if ((insn & 0x7C00_0000) == 0x1400_0000) {
+            delta = signExtend(insn & 0x03FF_FFFF, 26) << 2;
+        } else if ((insn & 0xFF00_0010) == 0x5400_0000) {
+            delta = signExtend((insn >> 5) & 0x7FFFF, 19) << 2;
+        } else if ((insn & 0x7E00_0000) == 0x3400_0000 or
+            (insn & 0x7E00_0000) == 0x3600_0000)
+        {
+            const bits: u5 = if ((insn & 0x7E00_0000) == 0x3400_0000) 19 else 14;
+            delta = signExtend((insn >> 5) & ((@as(u32, 1) << bits) - 1), bits) << 2;
+        } else if ((insn & 0x9F00_0000) == 0x1000_0000) {
+            const imm = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 3);
+            delta = signExtend(imm, 21);
+        } else {
+            continue;
+        }
+
+        const target = insn_rva + delta;
+        if (target < 0 or target >= pe.size_image) continue;
+        const target_rva: u32 = @intCast(target);
+        if (target_rva >= go_rva and target_rva < end_rva) continue;
+
+        std.debug.print(
+            "FAIL: {s}: ARM64 PC-relative branch/reference at rva 0x{X} targets 0x{X}, outside carved range 0x{X}..0x{X}\n",
+            .{ dll_path, @as(u32, @intCast(insn_rva)), target_rva, go_rva, end_rva },
+        );
+        return error.BranchOutside;
     }
 }
 

@@ -98,8 +98,10 @@ check_artifacts() {
         zig-out/bin/zigdonut \
         src/bin/dotnetloader32.sc \
         src/bin/dotnetloader64.sc \
+        src/bin/dotnetloaderarm64.sc \
         src/bin/peloader32.sc \
         src/bin/peloader64.sc \
+        src/bin/peloaderarm64.sc \
         src/bin/elfloader64.sc; do
         [ -s "$f" ] || fail "missing or empty artifact: $f"
     done
@@ -166,6 +168,16 @@ check_dotnet_envelopes() {
         run_case make-mixed python3 test/tools/mutate_mixed.py "$hello" "$out/mixed.exe"
         run_case_expect 3 gen-mixed "$gen" "$out/mixed.exe" "$out/mixed.sc"
         assert_no_file "$out/mixed.sc"
+        if [ -f "$fixtures/hello_args_x64.exe" ]; then
+            run_case make-arm64-dotnet python3 test/tools/mutate_pe_machine.py \
+                "$fixtures/hello_args_x64.exe" "$out/arm64_dotnet.exe" 0xaa64
+            run_case gen-arm64-dotnet "$gen" "$out/arm64_dotnet.exe" "$out/arm64_dotnet.sc"
+            run_case inspect-arm64-dotnet "$inspect" "$out/arm64_dotnet.sc" \
+                --expect-kind pe --expect-arch arm64 --expect-type 2 \
+                --loader-file src/bin/dotnetloaderarm64.sc
+        else
+            skip "ARM64 .NET fixture unavailable"
+        fi
 
         local long_args
         long_args=$(python3 -c 'print("b" * 8100, end="")')
@@ -210,6 +222,11 @@ if [ "$mode" = "gen" ]; then
     assert_same "$out/test_elf.raw" "$test_elf"
     assert_grep "$out/logs/inspect-elf.log" "elf class=2"
 
+    cp "$test_elf" "$out/incompressible.elf" || fail "copy incompressible fixture"
+    head -c 1048576 /dev/urandom >>"$out/incompressible.elf"
+    run_case_expect 5 gen-incompressible "$gen" "$out/incompressible.elf" "$out/incompressible.sc"
+    assert_no_file "$out/incompressible.sc"
+
     # --- CLI and error paths --------------------------------------------
     run_case gen-help "$gen" -h
     assert_grep "$out/logs/gen-help.log" "usage:"
@@ -230,6 +247,14 @@ if [ "$mode" = "gen" ]; then
         assert_no_file "$out/em386.sc"
         run_case_expect 3 gen-elf32 "$gen" "$out/elf32.bin" "$out/elf32.sc"
         assert_no_file "$out/elf32.sc"
+
+        run_case build-arm64-pe zig cc -target aarch64-windows-gnu -O2 \
+            -o "$out/arm64.exe" testdata/pe/hello_arm64.c
+        run_case gen-arm64 "$gen" "$out/arm64.exe" "$out/arm64.sc"
+        run_case inspect-arm64 "$inspect" "$out/arm64.sc" \
+            --expect-kind pe --expect-arch arm64 \
+            --loader-file src/bin/peloaderarm64.sc --raw-out "$out/arm64.raw"
+        assert_same "$out/arm64.raw" "$out/arm64.exe"
 
         long_args=$(python3 -c 'print("a" * 8101, end="")')
         run_case_expect 1 gen-args-too-long "$gen" -p "$long_args" testdata/rusthello64.exe "$out/long.sc"
@@ -277,6 +302,22 @@ elif [ "$mode" = "elf" ]; then
         [ -n "$line" ] || continue
         grep -Fq -- "$line" "$elf_out" || fail "ELF output is missing: $line"
     done <test/expected/elf_test_elf.txt
+
+    many_out="$out/elf_many_args.txt"
+    rm -f "$many_out"
+    many_args=()
+    for _ in {1..600}; do many_args+=(a); done
+    run_case elf-run-many "$elfscloader" "$out/test_elf.sc" "$many_out" "${many_args[@]}"
+    ready=0
+    for _ in $(seq 1 300); do
+        if [ -f "$many_out" ] && grep -Fq "argc = 600" "$many_out" && grep -Fq "auxv: AT_NULL" "$many_out"; then
+            ready=1
+            break
+        fi
+        sleep 0.1
+    done
+    [ "$ready" -eq 1 ] || fail "ELF loader rejected 600 arguments: $many_out"
+    pass elf-many-args
 
     sleep 0.2
     zombies=$(ps -eo stat=,comm= | awk '$1 ~ /^Z/ && $2 == "test_elf" {print $0}')

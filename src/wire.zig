@@ -1,6 +1,7 @@
 //! Shellcode envelope layout shared by the generator and every loader.
 //!
-//!   E8 <instlen> | rawlen | packlen | key[128] | [wipe] | payload | pop | loader
+//!   x86/x64: E8 <instlen> | rawlen | packlen | key[128] | [wipe] | payload | pop | loader
+//!   ARM64:   ADR x0, info | B loader | info | payload | padding | loader
 //!
 //! PE payloads carry a header-wipe flag, ELF payloads do not.  All offsets are
 //! relative to the info block, i.e. the address the loader receives after the
@@ -16,6 +17,8 @@
 const std = @import("std");
 
 pub const key_len: usize = 128;
+
+pub const Arch = enum { x86, x64, arm64 };
 
 pub const call_opcode: u8 = 0xE8;
 pub const instlen_off: usize = 1;
@@ -37,6 +40,17 @@ pub const info_off: usize = call_len;
 pub const pe_header_len: usize = info_off + pe_info_len; // 142
 pub const elf_header_len: usize = info_off + elf_info_len; // 141
 
+/// ARM64 entry stub: `adr x0, info; b loader`.
+pub const arm64_stub_len: usize = 8;
+pub const arm64_info_off: usize = arm64_stub_len;
+pub const arm64_pe_header_len: usize = arm64_info_off + pe_info_len; // 145
+pub const arm64_adr_x0_info: u32 = 0x10000040;
+pub const arm64_branch_opcode: u32 = 0x14000000;
+
+pub inline fn align4(value: usize) usize {
+    return (value + 3) & ~@as(usize, 3);
+}
+
 /// x86_64: `pop rcx`.
 pub const pop_pe: u8 = 0x59;
 /// x86: `pop edx; pop ecx; push edx`.
@@ -45,12 +59,30 @@ pub const pop_pe_x86 = [3]u8{ 0x5A, 0x51, 0x52 };
 pub const pop_elf = [2]u8{ 0x41, 0x58 };
 
 pub const elf_trailer_len = pop_elf.len;
-pub inline fn pe_trailer_len(is64: bool) usize {
-    return 1 + (if (is64) 0 else pop_pe_x86.len);
+pub inline fn pe_trailer_len(arch: Arch) usize {
+    return switch (arch) {
+        .x86 => 1 + pop_pe_x86.len,
+        .x64 => 1,
+        .arm64 => 0,
+    };
 }
 
-/// Compressed payloads of incompressible input can be as large as the raw
-/// payload, so `rlen == packlen` is valid. Both loaders share this check.
+pub inline fn pe_payload_offset(arch: Arch) usize {
+    return switch (arch) {
+        .x86, .x64 => pe_header_len,
+        .arm64 => arm64_pe_header_len,
+    };
+}
+
+pub inline fn pe_loader_offset(arch: Arch, packlen: usize) usize {
+    return switch (arch) {
+        .x86, .x64 => pe_header_len + packlen + pe_trailer_len(arch),
+        .arm64 => align4(arm64_pe_header_len + packlen),
+    };
+}
+
+/// The generator rejects payloads that do not shrink, so both loaders can use
+/// the same compact length check.
 pub inline fn lengthsValid(rlen: usize, packlen: usize) bool {
     return packlen != 0 and rlen >= packlen;
 }

@@ -9,6 +9,7 @@
 1. 静态TLS的支持(比如rust的exe/dll)，目前只有IoM/c3/MemoryModulePP等支持部分操作系统
 2. 没有重定位表时，会尝试根据ImageBase申请内存
 3. 更彻底的擦除，除了擦除PE头之外，还擦除了导入表
+4. x86/x64/ARM64 native PE loader，ARM64 由 Zig 交叉编译
 
 ### .NET (Windows)
 
@@ -17,7 +18,7 @@
 3. runtime 候选顺序 `v4.0.30319` → `v2.0.50727` → 程序集元数据版本
 4. 默认使用 Default AppDomain，也可用 `-d` 创建新域；退出时调用 `UnloadDomain`
 5. 命令行参数最长 8100 字节，UTF-8 失败时回退 ANSI 代码页
-6. x86/x64 两套位置无关 loader，无 .rdata 引用和基址重定位
+6. x86/x64/ARM64 三套位置无关 loader，无 .rdata 引用和基址重定位
 
 ### ELF (Linux x86_64)
 
@@ -40,6 +41,7 @@ zig build
 | 文件 | 说明 |
 |------|------|
 | `zigdonut` | 生成器，将PE/.NET/ELF转为shellcode |
+| `zigdonut-arm64.exe` | Windows ARM64 原生生成器 |
 | `elfdebug` | ELF loader调试(独立可执行) |
 | `elfscloader` | ELF shellcode加载器(C语言) |
 | `pedebugXX.exe` | PE loader调试 |
@@ -90,7 +92,7 @@ zigdonut.exe -c Namespace.Class -m Run -p "arg1 arg2" -d mydomain \
 
 | 选项 | 说明 |
 |------|------|
-| `-a x86\|x64` | 目标 shellcode 架构，默认 x64（AnyCPU 无法从 PE 头推断） |
+| `-a x86\|x64\|arm64` | 目标 shellcode 架构，默认 x64；ARM64 程序集会自动推断（AnyCPU 无法从 PE 头推断） |
 | `-c <class>` | .NET DLL 类名，可带命名空间 |
 | `-m <method>` | .NET DLL 静态方法名 |
 | `-p <args>` | 传给 `Main`/方法的命令行，最长 8100 字节 |
@@ -112,6 +114,14 @@ dotnetdebug64.exe lib.dll dll Namespace.Class Run "a b"
 # 执行生成的 .sc
 dotnetdebug64.exe hello.sc
 ```
+
+### 生成限制
+
+- PE 支持 x86/x64/ARM64，其他 Machine 类型会被拒绝。
+- ARM64 native PE 会刷新指令缓存，并支持 `DIR64`、`PAGEBASE_REL21`、`REL21`、`PAGEOFFSET_12A/12L` 重定位。
+- ARM64 TLS 通过 ntdll 中的 `LdrpHandleTlsData` 候选定位与 `.pdata` 函数边界校验完成静态 TLS 初始化。
+- 输入必须能被 Apultra 压缩；压缩后没有变小时，生成器返回退出码 `5` 且不写输出文件。
+- ELF 仅支持 x86_64 静态 PIE，并会在生成阶段校验程序头、动态表和 RELATIVE 重定位。
 
 ### PE (Windows)
 
@@ -157,8 +167,9 @@ zig build test
 | `zig build test-gen` | 生成器 CLI、PE/ELF/.NET 分支、信封字段 |
 | `zig build test-elf` | 生成 `test_elf` shellcode，经 `elfscloader` 执行并断言 argc/argv/cwd/auxv |
 | `zig build test-win` | Windows PE / .NET E2E（需要 Windows host 和 .NET Framework） |
-| `zig build test-all` | `test` + `test-win` |
-| `zig build runners` | 只构建 Windows 测试用 `runner32/64.exe`（可在 Linux 交叉编译） |
+| `zig build test-win-arm64` | 原生 Windows ARM64 TLS、重定位和执行测试 |
+| `zig build test-all` | `test` + `test-win` + `test-win-arm64` |
+| `zig build runners` | 构建 Windows 测试用 `runner32/64/arm64.exe`（可在 Linux 交叉编译） |
 
 缺少 `mcs`/`csc`、.NET Framework 或非 Windows 环境时，相关用例会打印
 `SKIP` 并以 0 退出，不会伪装成通过。测试日志在 `zig-cache/test/` 下。

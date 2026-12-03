@@ -165,22 +165,22 @@ pub fn parse(blob: []const u8) ParseError!Parsed {
     if (arg_len > max_args) return error.ArgsTooLong;
 
     var off: usize = header_len;
-    if (off + rt_len > blob.len) return error.Truncated;
+    if (off > blob.len or rt_len > blob.len - off) return error.Truncated;
     const runtime = blob[off .. off + rt_len];
     off += rt_len;
-    if (off + dm_len > blob.len) return error.Truncated;
+    if (off > blob.len or dm_len > blob.len - off) return error.Truncated;
     const domain = blob[off .. off + dm_len];
     off += dm_len;
-    if (off + cls_len > blob.len) return error.Truncated;
+    if (off > blob.len or cls_len > blob.len - off) return error.Truncated;
     const cls = blob[off .. off + cls_len];
     off += cls_len;
-    if (off + mth_len > blob.len) return error.Truncated;
+    if (off > blob.len or mth_len > blob.len - off) return error.Truncated;
     const method = blob[off .. off + mth_len];
     off += mth_len;
-    if (off + arg_len > blob.len) return error.Truncated;
+    if (off > blob.len or arg_len > blob.len - off) return error.Truncated;
     const args = blob[off .. off + arg_len];
     off += arg_len;
-    if (off + asm_len > blob.len) return error.Truncated;
+    if (off > blob.len or asm_len > blob.len - off) return error.Truncated;
     const assembly = blob[off .. off + asm_len];
     off += asm_len;
     if (off != blob.len) return error.LengthMismatch;

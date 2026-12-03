@@ -19,6 +19,7 @@ const Metadata = enum { valid, bad_signature, no_nul_tail };
 
 const PeOptions = struct {
     pe32_plus: bool = false,
+    machine: ?u16 = null,
     dll: bool = false,
     com_rva: u32 = 0x1100,
     export_rva: u32 = 0,
@@ -53,7 +54,7 @@ fn buildPe(opts: PeOptions) ![]u8 {
     const nt = 0x80;
     put32(buf, nt, if (opts.bad_nt_signature) 0xDEADBEEF else 0x00004550);
     const fh = nt + 4;
-    put16(buf, fh, if (opts.pe32_plus) 0x8664 else 0x14C);
+    put16(buf, fh, opts.machine orelse if (opts.pe32_plus) 0x8664 else 0x14C);
     put16(buf, fh + 2, 1);
     const size_opt: u16 = if (opts.pe32_plus) 240 else 224;
     put16(buf, fh + 16, size_opt);
@@ -147,6 +148,7 @@ test ".NET EXE PE32 metadata" {
     try std.testing.expect(!info.is_dll);
     try std.testing.expect(!info.is_pe32_plus);
     try std.testing.expect(!info.is_mixed);
+    try std.testing.expectEqual(@as(u16, 0x014C), info.machine);
     try std.testing.expectEqualStrings("v4.0.30319", info.runtime[0..info.runtime_len]);
 }
 
@@ -162,7 +164,16 @@ test ".NET PE32+ flag" {
     defer allocator.free(buf);
     const info = (try netpe.detect(buf)).?;
     try std.testing.expect(info.is_pe32_plus);
+    try std.testing.expectEqual(@as(u16, 0x8664), info.machine);
     try std.testing.expectEqualStrings("v4.0.30319", info.runtime[0..info.runtime_len]);
+}
+
+test ".NET ARM64 machine is reported" {
+    const buf = try buildPe(.{ .pe32_plus = true, .machine = 0xAA64 });
+    defer allocator.free(buf);
+    const info = (try netpe.detect(buf)).?;
+    try std.testing.expect(info.is_pe32_plus);
+    try std.testing.expectEqual(@as(u16, 0xAA64), info.machine);
 }
 
 test "mixed-mode is detected through the export directory" {

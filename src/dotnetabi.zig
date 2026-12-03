@@ -53,7 +53,7 @@ pub const SAFEARRAY = extern struct {
 /// x86 passes stack aggregates with 4-byte alignment. Including i64 in the
 /// x86 union makes Zig align VARIANT to 8 and insert a 4-byte hole before it,
 /// which shifts every following argument and makes Invoke_3 return
-/// E_INVALIDARG. Keep the 8-byte-aligned payload only for x86_64.
+/// E_INVALIDARG. Keep the 8-byte-aligned payload for 64-bit targets.
 pub const VariantData32 = extern union {
     plVal: ?*anyopaque,
     bstrVal: BSTR,
