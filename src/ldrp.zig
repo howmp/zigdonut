@@ -153,6 +153,56 @@ inline fn arm64FunctionStart(nt: *const st.IMAGE_NT_HEADERS, code_addr: usize) u
     return @truncate(image_base + best);
 }
 
+inline fn arm64XdataOwner(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, filter_rva: u32) usize {
+    if (nt.OptionalHeader.NumberOfRvaAndSizes <= 3) return not_found;
+    const dir = nt.OptionalHeader.DataDirectory[3];
+    if (dir.VirtualAddress == 0 or dir.Size < 8) return not_found;
+
+    var ref_pos = indexOfInt(u32, memory, 0, filter_rva);
+    while (ref_pos != not_found) {
+        const ref_rva = nt.OptionalHeader.BaseOfCode + ref_pos;
+        if (!(ref_rva >= dir.VirtualAddress and ref_rva - dir.VirtualAddress < dir.Size)) break;
+        ref_pos = indexOfInt(u32, memory, ref_pos + 1, filter_rva);
+    }
+    if (ref_pos == not_found) return not_found;
+    const ref_rva = nt.OptionalHeader.BaseOfCode + ref_pos;
+
+    const image_base = nt.OptionalHeader.ImageBase;
+    const entries: [*]const u8 = @ptrFromInt(image_base + dir.VirtualAddress);
+    const count = dir.Size / 8;
+    var best_begin: u32 = 0;
+    var best_xdata: u32 = 0;
+    var found = false;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const begin = @as(*align(1) const u32, @ptrCast(entries + i * 8)).*;
+        const unwind = @as(*align(1) const u32, @ptrCast(entries + i * 8 + 4)).*;
+        if ((unwind & 3) != 0) continue;
+        const xdata_rva = unwind & ~@as(u32, 3);
+        if (xdata_rva > ref_rva or xdata_rva <= best_xdata) continue;
+        if (ref_rva - xdata_rva > 0x1000) continue;
+
+        const xdata: [*]const u8 = @ptrFromInt(image_base + xdata_rva);
+        const header = @as(*align(1) const u32, @ptrCast(xdata)).*;
+        if ((header & (1 << 20)) == 0) continue;
+
+        const extended = (header >> 22) != 0;
+        const header_size: u32 = if (extended) 4 else 8;
+        const epilog_count: u32 = if (extended) (header >> 22) & 0x1F else @as(*align(1) const u16, @ptrCast(xdata + 4)).*;
+        const code_words: u32 = if (extended) (header >> 27) & 0x1F else (@as(*align(1) const u16, @ptrCast(xdata + 6)).*) >> 8;
+        const has_single_epilog = (header & (1 << 21)) != 0;
+        const handler_offset = header_size + (if (has_single_epilog) @as(u32, 0) else epilog_count * 4) + code_words * 4;
+        if (handler_offset > ref_rva - xdata_rva) continue;
+        if (xdata_rva + handler_offset + 4 > ref_rva) continue;
+
+        best_begin = begin;
+        best_xdata = xdata_rva;
+        found = true;
+    }
+    if (!found or best_begin >= nt.OptionalHeader.SizeOfImage) return not_found;
+    return @truncate(image_base + best_begin);
+}
+
 inline fn findArm64(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, strptr: usize) usize {
     var pos: usize = 0;
     while (pos + 8 <= memory.len) : (pos += 4) {
@@ -160,21 +210,32 @@ inline fn findArm64(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, strptr: 
         const insn = readU32(memory, pos);
         const adr = arm64reloc.adrTarget(insn, pc);
         if (adr != 0 and adr == strptr) {
-            const fn_addr = arm64FunctionStart(nt, pc);
-            log.print("[+]arm64 TLS fn ADR: 0x{X}", .{fn_addr});
-            return fn_addr;
+            const filter = arm64FunctionStart(nt, pc);
+            if (filter != not_found) {
+                const filter_rva: u32 = @truncate(filter - nt.OptionalHeader.ImageBase);
+                const owner = arm64XdataOwner(memory, nt, filter_rva);
+                if (owner != not_found) {
+                    log.print("[+]arm64 TLS fn via ADR: 0x{X}", .{owner});
+                    return owner;
+                }
+            }
         }
 
         const page = arm64reloc.adrpPage(insn, pc);
         if (page == 0) continue;
         const add = readU32(memory, pos + 4);
         const reg = insn & 0x1F;
-        if (reg != ((add >> 5) & 0x1F) or reg != (add & 0x1F)) continue;
+        if (reg != ((add >> 5) & 0x1F)) continue;
         const target = arm64reloc.addLo12Target(add, page);
-        if (target != 0 and target == strptr) {
-            const fn_addr = arm64FunctionStart(nt, pc);
-            log.print("[+]arm64 TLS fn ADRP: 0x{X}", .{fn_addr});
-            return fn_addr;
+        if (target == 0 or target != strptr) continue;
+
+        const filter = arm64FunctionStart(nt, pc);
+        if (filter == not_found) continue;
+        const filter_rva: u32 = @truncate(filter - nt.OptionalHeader.ImageBase);
+        const owner = arm64XdataOwner(memory, nt, filter_rva);
+        if (owner != not_found) {
+            log.print("[+]arm64 TLS fn via ADRP/xdata: 0x{X}", .{owner});
+            return owner;
         }
     }
     return not_found;

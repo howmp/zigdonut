@@ -326,9 +326,7 @@ fn checkArm64Branches(pe: Pe, go_rva: u32, end_rva: u32, sc: []const u8, dll_pat
         if ((insn & 0x9F00_0000) == 0x9000_0000 and off + 8 <= sc.len) {
             const add = rd32(sc, off + 4);
             const reg = insn & 0x1F;
-            if (reg == ((add >> 5) & 0x1F) and reg == (add & 0x1F) and
-                (add & 0x7F80_0000) == 0x1100_0000)
-            {
+            if (reg == ((add >> 5) & 0x1F) and (add & 0x7F80_0000) == 0x1100_0000) {
                 const imm21 = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 3);
                 const page = (insn_rva & ~@as(i64, 0xFFF)) + (signExtend(imm21, 21) << 12);
                 const add_imm: i64 = (add >> 10) & 0xFFF;
