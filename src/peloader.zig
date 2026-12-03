@@ -204,6 +204,7 @@ inline fn flushCode(img: *const PeImage) void {
 
 inline fn installTls(img: *const PeImage) void {
     const tls_ldr = ldrp.find(img.apis.LoadLibraryA.?);
+    log.print("[+]LdrpHandleTlsData: 0x{X}", .{tls_ldr});
     if (tls_ldr != ldrp.not_found) {
         img.tls_entry.DllBase = img.cs.ptr;
         if (comptime builtin.cpu.arch == .aarch64) {
@@ -225,6 +226,7 @@ inline fn installTls(img: *const PeImage) void {
     }
 
     const rva = img.nt.OptionalHeader.DataDirectory[st.IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+    log.print("[+]TLS directory RVA: 0x{X}", .{rva});
     if (rva == 0) return;
     const tls = rva2va(*const st.IMAGE_TLS_DIRECTORY, img.cs.ptr, rva);
     var callback = tls.AddressOfCallBacks;

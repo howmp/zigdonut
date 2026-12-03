@@ -12,7 +12,10 @@ pub const Error = error{
     NotPE,
     InvalidPE,
     UnsupportedMachine,
-    UnsupportedPeFeature,
+    UnsupportedPeEntryPoint,
+    UnsupportedPeImportLayout,
+    UnsupportedPeRelocation,
+    UnsupportedPeDelayImport,
     NotELF,
     NotELFCLASS64,
     ELFDATA2LSB,
@@ -44,6 +47,7 @@ const pt_tls: u32 = 7;
 
 const PeInfo = struct {
     kind: PeKind,
+    dd_off: usize,
     section_off: usize,
     num_sections: u16,
     size_headers: u32,
@@ -52,7 +56,6 @@ const PeInfo = struct {
     entry_rva: u32,
     characteristics: u16,
     num_dirs: usize,
-    dirs: [16]pe.IMAGE_DATA_DIRECTORY,
 };
 
 inline fn fits(total: usize, off: usize, len: usize) bool {
@@ -74,12 +77,6 @@ inline fn rd64(data: []const u8, off: usize) u64 {
 inline fn u64RangeFits(total: usize, off: u64, len: u64) bool {
     if (off > std.math.maxInt(usize) or len > std.math.maxInt(usize)) return false;
     return fits(total, @intCast(off), @intCast(len));
-}
-
-inline fn emptyDirectories() [16]pe.IMAGE_DATA_DIRECTORY {
-    var dirs: [16]pe.IMAGE_DATA_DIRECTORY = undefined;
-    for (&dirs) |*dir| dir.* = .{ .VirtualAddress = 0, .Size = 0 };
-    return dirs;
 }
 
 fn parsePe(data: []const u8) Error!PeInfo {
@@ -118,7 +115,7 @@ fn parsePe(data: []const u8) Error!PeInfo {
     const size_headers = rd32(data, optional_off + 60);
     if (size_image == 0 or size_headers == 0 or size_headers > size_image) return error.InvalidPE;
     if (size_headers > data.len) return error.InvalidPE;
-    if (entry_rva == 0 or entry_rva >= size_image) return error.UnsupportedPeFeature;
+    if (entry_rva == 0 or entry_rva >= size_image) return error.UnsupportedPeEntryPoint;
     if (section_off + section_bytes > size_headers) return error.InvalidPE;
 
     const ndirs_off: usize = if (kind == .x86) 92 else 108;
@@ -127,14 +124,9 @@ fn parsePe(data: []const u8) Error!PeInfo {
     const num_dirs = @min(num_dirs_raw, 16);
     if (dd_rel > size_optional or num_dirs > (size_optional - dd_rel) / 8) return error.InvalidPE;
 
-    var dirs = emptyDirectories();
-    for (0..num_dirs) |i| {
-        const off = optional_off + dd_rel + i * 8;
-        dirs[i] = .{ .VirtualAddress = rd32(data, off), .Size = rd32(data, off + 4) };
-    }
-
     return .{
         .kind = kind,
+        .dd_off = optional_off + dd_rel,
         .section_off = section_off,
         .num_sections = num_sections,
         .size_headers = size_headers,
@@ -143,8 +135,14 @@ fn parsePe(data: []const u8) Error!PeInfo {
         .entry_rva = entry_rva,
         .characteristics = characteristics,
         .num_dirs = num_dirs,
-        .dirs = dirs,
     };
+}
+
+fn dataDirectory(data: []const u8, info: *const PeInfo, index: usize) ?pe.IMAGE_DATA_DIRECTORY {
+    if (index >= info.num_dirs) return null;
+    const off = info.dd_off + index * 8;
+    if (!fits(data.len, off, 8)) return null;
+    return .{ .VirtualAddress = rd32(data, off), .Size = rd32(data, off + 4) };
 }
 
 fn rvaRangeInImage(info: *const PeInfo, rva: u64, len: u64) bool {
@@ -199,8 +197,7 @@ fn checkThunkRva(base: u32, index: usize, width: usize, size_image: u32) ?u32 {
 }
 
 fn validateImports(data: []const u8, info: *const PeInfo) Error!void {
-    if (info.num_dirs <= pe.IMAGE_DIRECTORY_ENTRY_IMPORT) return;
-    const dir = info.dirs[pe.IMAGE_DIRECTORY_ENTRY_IMPORT];
+    const dir = dataDirectory(data, info, pe.IMAGE_DIRECTORY_ENTRY_IMPORT) orelse return;
     if (dir.VirtualAddress == 0) return;
     if (dir.Size < import_descriptor_len or !rvaRangeInImage(info, dir.VirtualAddress, dir.Size)) {
         return error.InvalidPE;
@@ -217,7 +214,7 @@ fn validateImports(data: []const u8, info: *const PeInfo) Error!void {
         const name_rva = rd32(data, desc_off + 12);
         const first_thunk = rd32(data, desc_off + 16);
         if (original_first_thunk == 0 and name_rva == 0 and first_thunk == 0) return;
-        if (original_first_thunk == 0 or first_thunk == 0 or name_rva == 0) return error.UnsupportedPeFeature;
+        if (original_first_thunk == 0 or first_thunk == 0 or name_rva == 0) return error.UnsupportedPeImportLayout;
 
         const name_off = rvaToFile(data, info, name_rva, 1) orelse return error.InvalidPE;
         if (!cStringAt(data, name_off)) return error.InvalidPE;
@@ -243,8 +240,7 @@ fn validateImports(data: []const u8, info: *const PeInfo) Error!void {
 }
 
 fn validateRelocations(data: []const u8, info: *const PeInfo) Error!void {
-    if (info.num_dirs <= pe.IMAGE_DIRECTORY_ENTRY_BASERELOC) return;
-    const dir = info.dirs[pe.IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    const dir = dataDirectory(data, info, pe.IMAGE_DIRECTORY_ENTRY_BASERELOC) orelse return;
     const stripped = (info.characteristics & pe.IMAGE_FILE_RELOCS_STRIPPED) != 0;
     if (stripped) {
         if (dir.VirtualAddress != 0 or dir.Size != 0) return error.InvalidPE;
@@ -284,7 +280,7 @@ fn validateRelocations(data: []const u8, info: *const PeInfo) Error!void {
                     pe.IMAGE_REL_BASED_ARM64_PAGEOFFSET_12L,
                     pe.IMAGE_REL_BASED_DIR64,
                     => {},
-                    else => return error.UnsupportedPeFeature,
+                    else => return error.UnsupportedPeRelocation,
                 }
                 if (reloc_type >= pe.IMAGE_REL_BASED_ARM64_PAGEBASE_REL21 and reloc_type <= pe.IMAGE_REL_BASED_ARM64_PAGEOFFSET_12L) {
                     if (!rvaRangeInImage(info, target, 4)) return error.InvalidPE;
@@ -315,8 +311,7 @@ fn vaToRva(info: *const PeInfo, va: u64, len: u64) ?u32 {
 }
 
 fn validateTls(data: []const u8, info: *const PeInfo) Error!void {
-    if (info.num_dirs <= pe.IMAGE_DIRECTORY_ENTRY_TLS) return;
-    const dir = info.dirs[pe.IMAGE_DIRECTORY_ENTRY_TLS];
+    const dir = dataDirectory(data, info, pe.IMAGE_DIRECTORY_ENTRY_TLS) orelse return;
     if (dir.VirtualAddress == 0) return;
 
     const width: usize = if (info.kind == .x86) 4 else 8;
@@ -376,7 +371,9 @@ pub fn nativePeKind(data: []const u8) Error!PeKind {
     try validateImports(data, &info);
     try validateRelocations(data, &info);
     try validateTls(data, &info);
-    if (info.num_dirs > 13 and info.dirs[13].VirtualAddress != 0) return error.UnsupportedPeFeature;
+    if (dataDirectory(data, &info, 13)) |delay_import| {
+        if (delay_import.VirtualAddress != 0 or delay_import.Size != 0) return error.UnsupportedPeDelayImport;
+    }
     return info.kind;
 }
 

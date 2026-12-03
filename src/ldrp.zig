@@ -14,6 +14,7 @@ const windows = std.os.windows;
 const st = @import("pe.zig");
 const obf = @import("obf.zig");
 const arm64reloc = @import("arm64reloc.zig");
+const log = @import("log.zig");
 
 pub const LoadLibraryA = *const fn (lpLibFileName: windows.LPCSTR) callconv(windows.WINAPI) windows.PVOID;
 
@@ -111,6 +112,7 @@ pub inline fn find(loadLibraryA: LoadLibraryA) usize {
     const strpos = indexOfBytes(memory, 0, obf.str("LdrpHandleTlsData"));
     if (strpos == not_found) return not_found;
     const strptr = @intFromPtr(memory.ptr) + strpos;
+    log.print("[+]LdrpHandleTlsData string: 0x{X}", .{strptr});
 
     return switch (comptime builtin.cpu.arch) {
         .x86 => findX86(memory, strptr),
@@ -157,7 +159,11 @@ inline fn findArm64(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, strptr: 
         const pc = @intFromPtr(memory.ptr) + pos;
         const insn = readU32(memory, pos);
         const adr = arm64reloc.adrTarget(insn, pc);
-        if (adr != 0 and adr == strptr) return arm64FunctionStart(nt, pc);
+        if (adr != 0 and adr == strptr) {
+            const fn_addr = arm64FunctionStart(nt, pc);
+            log.print("[+]arm64 TLS fn ADR: 0x{X}", .{fn_addr});
+            return fn_addr;
+        }
 
         const page = arm64reloc.adrpPage(insn, pc);
         if (page == 0) continue;
@@ -165,7 +171,11 @@ inline fn findArm64(memory: []const u8, nt: *const st.IMAGE_NT_HEADERS, strptr: 
         const reg = insn & 0x1F;
         if (reg != ((add >> 5) & 0x1F) or reg != (add & 0x1F)) continue;
         const target = arm64reloc.addLo12Target(add, page);
-        if (target != 0 and target == strptr) return arm64FunctionStart(nt, pc);
+        if (target != 0 and target == strptr) {
+            const fn_addr = arm64FunctionStart(nt, pc);
+            log.print("[+]arm64 TLS fn ADRP: 0x{X}", .{fn_addr});
+            return fn_addr;
+        }
     }
     return not_found;
 }

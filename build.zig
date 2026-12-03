@@ -31,6 +31,7 @@ pub fn build(b: *std.Build) void {
         addDebugExe(b, b.fmt("pedebug{s}", .{a.bits}), "src/debug/pedebug.zig", "peloader", "src/peloader.zig", target);
         addDebugExe(b, b.fmt("dotnetdebug{s}", .{a.bits}), "src/debug/dotnetdebug.zig", "dotnetloader", "src/dotnetloader.zig", target);
     }
+    addDebugExe(b, "pedebugarm64", "src/debug/pedebug.zig", "peloader", "src/peloader.zig", resolveTarget(b, .aarch64, .windows, .gnu));
     addDebugExe(b, "elfdebug", "src/debug/elfdebug.zig", "elfloader", "src/elfloader.zig", resolveTarget(b, .x86_64, .linux, .musl));
 
     // peloaders for gen shellcode
@@ -293,6 +294,8 @@ pub fn build(b: *std.Build) void {
         arm_run.addArg(b.getInstallPath(.bin, "zigdonut-arm64.exe"));
         arm_run.addArg("-Runner");
         arm_run.addArg(b.getInstallPath(.bin, "runnerarm64.exe"));
+        arm_run.addArg("-DebugLoader");
+        arm_run.addArg(b.getInstallPath(.bin, "pedebugarm64.exe"));
         arm_run.addArg("-Root");
         arm_run.addArg(b.pathFromRoot("."));
         arm_run.addArg("-OutDir");

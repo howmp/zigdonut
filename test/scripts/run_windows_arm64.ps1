@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Generator,
     [Parameter(Mandatory = $true)][string]$Runner,
+    [Parameter(Mandatory = $true)][string]$DebugLoader,
     [Parameter(Mandatory = $true)][string]$Root,
     [Parameter(Mandatory = $true)][string]$OutDir
 )
@@ -46,6 +47,13 @@ function Invoke-Native([string]$File, [string[]]$Arguments, [int]$TimeoutMs = 60
     }
 }
 
+function Show-DebugDiagnostics([string]$Sc) {
+    $debug = Invoke-Native -File $DebugLoader -Arguments @($Sc)
+    Write-Host "---- debug loader (exit $($debug.Code))"
+    Write-Host $debug.Stdout
+    Write-Host $debug.Stderr
+}
+
 if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne "Arm64") {
     Fail "this test requires a native ARM64 Windows runner"
 }
@@ -74,18 +82,19 @@ Pass "generate ARM64 shellcode"
 
 $ran = Invoke-Native -File $Runner -Arguments @($sc)
 if ($ran.Code -ne 0) {
-    Write-Host $ran.Stdout
-    Write-Host $ran.Stderr
+    Show-DebugDiagnostics $sc
     Fail "execute ARM64 shellcode (exit $($ran.Code))"
 }
 if (-not $ran.Stdout.Contains("hello arm64 tls=8")) {
     Write-Host $ran.Stdout
     Write-Host $ran.Stderr
+    Show-DebugDiagnostics $sc
     Fail "ARM64 TLS output mismatch"
 }
 if (-not $ran.Stderr.Contains("preferred image base unavailable for relocation test")) {
     Write-Host $ran.Stdout
     Write-Host $ran.Stderr
+    Show-DebugDiagnostics $sc
     Fail "ARM64 relocation rebase path was not exercised"
 }
 Pass "ARM64 TLS and relocation runtime"

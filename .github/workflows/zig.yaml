@@ -105,6 +105,7 @@ jobs:
 
           $debug = @(
             "pedebug32.exe", "pedebug64.exe",
+            "pedebugarm64.exe",
             "dotnetdebug32.exe", "dotnetdebug64.exe",
             "elfdebug", "elfscloader", "test_elf",
             "runner32.exe", "runner64.exe", "runnerarm64.exe"
