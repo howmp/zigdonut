@@ -1,6 +1,8 @@
 # zigdonut
 
-用zig实现精简版的donut，可将PE/.NET/ELF转换为shellcode
+用 Zig 实现并大幅增强的 [Donut](https://github.com/TheWover/donut) 风格 shellcode 生成器，可将 PE/.NET/ELF 转换为 shellcode。
+
+项目最初参考 Donut，但功能已经比原版 Donut 更强大：除 PE/.NET 的 x86/x64/ARM64 路径外，还支持 Linux ELF 与 RISC-V 64，并为内置 loader 提供单文件元数据、基本块重排、垃圾指令插入和可复现的 seed 驱动静态多态。
 
 ## 特性
 
@@ -29,9 +31,22 @@
 5. 切换工作目录到/tmp
 6. 使用运行时 `AT_PAGESZ` 映射段，兼容 4/16/64 KiB 页
 
+### Loader 静态多态
+
+1. 构建时为每个内置 loader 生成单个 `src/bin/{name}_{arch}.sc`，文件尾部内嵌 `SCM1` 元数据
+2. x86/x64/ARM64/RISC-V 64 loader 在生成阶段按随机 seed 重排基本块并插入语义无害垃圾指令
+3. x86 短跳转和 RISC-V 压缩跳转自动扩展，直接分支与 fallthrough 由生成器重新修补
+4. 输出仍是可直接执行的 loader 机器码，不包含运行时解密/自修改阶段
+5. envelope info 记录 layout seed、loader 源/输出摘要和垃圾指令数量，便于检查和复现
+
 ## 编译
 
 需要zig 0.13.0
+
+构建会在生成 loader 后调用 `objdump`；也可设置
+`ZIGDONUT_OBJDUMP` 指向兼容的 LLVM objdump，找不到 GNU objdump 时会尝试
+`llvm-objdump`。如果某条 loader 使用了尚未支持的 PC-relative 地址序列，
+元数据会将该 loader 标记为不可重排并保留原始字节。
 
 ```bash
 zig build
@@ -54,6 +69,9 @@ zig build
 
 生成器内嵌的 loader shellcode 统一使用 `src/bin/{name}_{arch}.sc`，
 例如 `peloader_x64.sc`、`dotnetloader_arm64.sc`、`elfloader_riscv64.sc`。
+`.sc` 的布局为“可执行 loader 字节 + `SCM1` 指令/分支元数据 +
+`SCB1` trailer”。生成器从同一个文件拆出 loader 和元数据后执行静态布局
+重写，不再产生独立 `.meta` 文件。
 
 ## 使用
 
@@ -117,6 +135,7 @@ zigdonut.exe -c Namespace.Class -m Run -p "arg1 arg2" -d mydomain \
 | `-p <args>` | 传给 `Main`/方法的命令行，最长 8100 字节 |
 | `-r <runtime>` | CLR 版本，默认读取程序集元数据 |
 | `-d <domain>` | AppDomain 名称；默认空，使用 Default AppDomain |
+| `-s <seed>` | loader 静态布局 seed，支持十进制或 `0x` 前缀；相同 seed 得到相同 loader 布局 |
 
 `-p` 为空时，.NET EXE 的 `Main(string[] args)` 使用宿主进程命令行
 （自动丢弃宿主 exe 路径）。DLL 没有 `-p` 时传 `null` 参数数组。

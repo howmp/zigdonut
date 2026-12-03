@@ -1,7 +1,7 @@
 //! Static checks for shellcode carved out of a PE DLL via the `go`/`goEnd`
 //! exports:
 //!
-//!   * the carved range must equal the generated `.sc` byte for byte;
+//!   * the carved range must equal the executable source segment in `.sc`;
 //!   * no base relocation may target the carved range;
 //!   * no direct call/jump inside the carved range may target code outside it;
 //!   * no absolute pointer into the source image may sit inside the carved
@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const loader_meta = @import("loader_meta");
 
 const allocator = std.heap.page_allocator;
 
@@ -385,8 +386,13 @@ fn checkChkstk(pe: Pe, dll_path: []const u8) !void {
 fn checkOne(dll_path: []const u8, sc_path: []const u8, abs_scan: bool) !void {
     const dll = try std.fs.cwd().readFileAlloc(allocator, dll_path, 1 << 30);
     defer allocator.free(dll);
-    const sc = try std.fs.cwd().readFileAlloc(allocator, sc_path, 1 << 30);
-    defer allocator.free(sc);
+    const artifact = try std.fs.cwd().readFileAlloc(allocator, sc_path, 1 << 30);
+    defer allocator.free(artifact);
+    const bundle = loader_meta.splitBundle(artifact) catch |err| {
+        std.debug.print("FAIL: {s}: invalid loader bundle: {s}\n", .{ sc_path, @errorName(err) });
+        return err;
+    };
+    const sc = bundle.source;
 
     const pe = try parsePe(dll);
     const go_rva = try exportRva(pe, "go");

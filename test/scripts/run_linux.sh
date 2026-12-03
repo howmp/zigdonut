@@ -78,6 +78,12 @@ assert_same() {
     cmp -s "$1" "$2" || fail "files differ: $1 $2"
 }
 
+assert_differs() {
+    if cmp -s "$1" "$2"; then
+        fail "files unexpectedly match: $1 $2"
+    fi
+}
+
 if command -v zig >/dev/null 2>&1; then
     zig_version="$(zig version)"
     case "$zig_version" in
@@ -132,14 +138,22 @@ check_cross_elf_envelopes() {
     run_case gen-elf-arm64 "$gen" zig-out/bin/test_elf-arm64 "$out/test_elf-arm64.sc"
     run_case inspect-elf-arm64 "$inspect" "$out/test_elf-arm64.sc" \
         --expect-kind elf --expect-arch arm64 \
-        --loader-file src/bin/elfloader_arm64.sc --raw-out "$out/test_elf-arm64.raw"
+        --loader-file src/bin/elfloader_arm64.sc --raw-out "$out/test_elf-arm64.raw" \
+        --loader-source-out "$out/test_elf-arm64.source" \
+        --loader-out "$out/test_elf-arm64.loader"
     assert_same "$out/test_elf-arm64.raw" zig-out/bin/test_elf-arm64
+    assert_differs "$out/test_elf-arm64.loader" "$out/test_elf-arm64.source"
+    assert_grep "$out/logs/gen-elf-arm64.log" "blocks="
 
     run_case gen-elf-riscv64 "$gen" zig-out/bin/test_elf-riscv64 "$out/test_elf-riscv64.sc"
     run_case inspect-elf-riscv64 "$inspect" "$out/test_elf-riscv64.sc" \
         --expect-kind elf --expect-arch riscv64 \
-        --loader-file src/bin/elfloader_riscv64.sc --raw-out "$out/test_elf-riscv64.raw"
+        --loader-file src/bin/elfloader_riscv64.sc --raw-out "$out/test_elf-riscv64.raw" \
+        --loader-source-out "$out/test_elf-riscv64.source" \
+        --loader-out "$out/test_elf-riscv64.loader"
     assert_same "$out/test_elf-riscv64.raw" zig-out/bin/test_elf-riscv64
+    assert_differs "$out/test_elf-riscv64.loader" "$out/test_elf-riscv64.source"
+    assert_grep "$out/logs/gen-elf-riscv64.log" "blocks="
 }
 
 check_cross_generators() {
@@ -315,13 +329,20 @@ if [ "$mode" = "gen" ]; then
     # --- PE branches -----------------------------------------------------
     run_case gen-pe64 "$gen" testdata/rusthello64.exe "$out/pe64.sc"
     run_case inspect-pe64 "$inspect" "$out/pe64.sc" --expect-kind pe --expect-wipe 0 \
-        --loader-file src/bin/peloader_x64.sc --raw-out "$out/pe64.raw"
+        --loader-file src/bin/peloader_x64.sc --raw-out "$out/pe64.raw" \
+        --loader-source-out "$out/pe64.source" \
+        --loader-out "$out/pe64.loader"
     assert_same "$out/pe64.raw" testdata/rusthello64.exe
+    assert_differs "$out/pe64.loader" "$out/pe64.source"
+    assert_grep "$out/logs/gen-pe64.log" "blocks="
 
     run_case gen-pe32 "$gen" testdata/rusthello32.exe "$out/pe32.sc"
     run_case inspect-pe32 "$inspect" "$out/pe32.sc" --expect-kind pe --expect-wipe 0 \
-        --loader-file src/bin/peloader_x86.sc --raw-out "$out/pe32.raw"
+        --loader-file src/bin/peloader_x86.sc --raw-out "$out/pe32.raw" \
+        --loader-source-out "$out/pe32.source" \
+        --loader-out "$out/pe32.loader"
     assert_same "$out/pe32.raw" testdata/rusthello32.exe
+    assert_differs "$out/pe32.loader" "$out/pe32.source"
 
     run_case gen-pe64-w "$gen" -w testdata/rusthello64.exe "$out/pe64_w.sc"
     run_case inspect-pe64-w "$inspect" "$out/pe64_w.sc" --expect-kind pe --expect-wipe 1 \
@@ -331,9 +352,22 @@ if [ "$mode" = "gen" ]; then
     # --- ELF branch ------------------------------------------------------
     run_case gen-elf "$gen" "$test_elf" "$out/test_elf.sc"
     run_case inspect-elf "$inspect" "$out/test_elf.sc" --expect-kind elf \
-        --loader-file src/bin/elfloader_x64.sc --raw-out "$out/test_elf.raw"
+        --loader-file src/bin/elfloader_x64.sc --raw-out "$out/test_elf.raw" \
+        --loader-source-out "$out/test_elf.source" \
+        --loader-out "$out/test_elf.loader"
     assert_same "$out/test_elf.raw" "$test_elf"
+    assert_differs "$out/test_elf.loader" "$out/test_elf.source"
     assert_grep "$out/logs/inspect-elf.log" "elf class=2"
+
+    run_case gen-elf-seed-a "$gen" -s 0x1234 "$test_elf" "$out/seed_a.sc"
+    run_case inspect-elf-seed-a "$inspect" "$out/seed_a.sc" --loader-out "$out/seed_a.loader"
+    run_case gen-elf-seed-b "$gen" --seed 0x1234 "$test_elf" "$out/seed_b.sc"
+    run_case inspect-elf-seed-b "$inspect" "$out/seed_b.sc" --loader-out "$out/seed_b.loader"
+    assert_same "$out/seed_a.loader" "$out/seed_b.loader"
+    run_case gen-elf-seed-c "$gen" -s 0x1235 "$test_elf" "$out/seed_c.sc"
+    run_case inspect-elf-seed-c "$inspect" "$out/seed_c.sc" --loader-out "$out/seed_c.loader"
+    assert_differs "$out/seed_a.loader" "$out/seed_c.loader"
+
     check_cross_elf_envelopes
     check_cross_generators
 

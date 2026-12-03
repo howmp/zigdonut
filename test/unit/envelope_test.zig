@@ -35,16 +35,18 @@ test "PE x64 envelope layout and round-trip" {
     const sc = try encodeCase(.pe, .x64, false, 0x1000, &payload, &loader);
     defer allocator.free(sc);
 
-    try std.testing.expectEqual(@as(usize, 142 + payload.len + 1 + loader.len), sc.len);
+    try std.testing.expectEqual(wire.pe_header_len + payload.len + 1 + loader.len, sc.len);
     try std.testing.expectEqual(@as(u8, 0xE8), sc[0]);
-    try std.testing.expectEqual(@as(u32, 137 + payload.len), rd32(sc, 1));
-    try std.testing.expectEqual(@as(u32, 0x1000), rd32(sc, 5));
-    try std.testing.expectEqual(@as(u32, payload.len), rd32(sc, 9));
-    for (sc[13..141]) |byte| try std.testing.expectEqual(@as(u8, 0x11), byte);
-    try std.testing.expectEqual(@as(u8, 0), sc[141]);
-    try std.testing.expectEqual(@as(u8, payload[0] ^ 0x11), sc[142]);
-    try std.testing.expectEqual(@as(u8, 0x59), sc[142 + payload.len]);
-    try std.testing.expectEqualSlices(u8, &loader, sc[143 + payload.len ..]);
+    try std.testing.expectEqual(@as(u32, wire.pe_info_len + payload.len), rd32(sc, wire.instlen_off));
+    try std.testing.expectEqual(@as(u32, 0x1000), rd32(sc, wire.info_off + wire.rawlen_off));
+    try std.testing.expectEqual(@as(u32, payload.len), rd32(sc, wire.info_off + wire.packlen_off));
+    for (sc[wire.info_off + wire.key_off .. wire.info_off + wire.key_off + wire.key_len]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0x11), byte);
+    }
+    try std.testing.expectEqual(@as(u8, 0), sc[wire.info_off + wire.wipe_off]);
+    try std.testing.expectEqual(@as(u8, payload[0] ^ 0x11), sc[wire.pe_header_len]);
+    try std.testing.expectEqual(@as(u8, 0x59), sc[wire.pe_header_len + payload.len]);
+    try std.testing.expectEqualSlices(u8, &loader, sc[wire.pe_header_len + payload.len + 1 ..]);
 
     const parsed = try env.parse(sc);
     try std.testing.expectEqual(env.Kind.pe, parsed.kind);
@@ -65,7 +67,7 @@ test "PE x86 envelope has pop edx / push ecx / push edx trailer" {
     const sc = try encodeCase(.pe, .x86, true, 0x2000, &payload, &loader);
     defer allocator.free(sc);
 
-    const trailer = 142 + payload.len;
+    const trailer = wire.pe_header_len + payload.len;
     try std.testing.expectEqual(@as(u8, 0x59), sc[trailer]);
     try std.testing.expectEqual(@as(u8, 0x5A), sc[trailer + 1]);
     try std.testing.expectEqual(@as(u8, 0x51), sc[trailer + 2]);
@@ -85,14 +87,14 @@ test "ELF envelope layout and round-trip" {
     const sc = try encodeCase(.elf, .x64, false, 0x3000, &payload, &loader);
     defer allocator.free(sc);
 
-    try std.testing.expectEqual(@as(usize, 141 + payload.len + 2 + loader.len), sc.len);
+    try std.testing.expectEqual(wire.elf_header_len + payload.len + 2 + loader.len, sc.len);
     try std.testing.expectEqual(@as(u8, 0xE8), sc[0]);
-    try std.testing.expectEqual(@as(u32, 136 + payload.len), rd32(sc, 1));
-    try std.testing.expectEqual(@as(u32, 0x3000), rd32(sc, 5));
-    try std.testing.expectEqual(@as(u32, payload.len), rd32(sc, 9));
-    try std.testing.expectEqual(@as(u8, 0x41), sc[141 + payload.len]);
-    try std.testing.expectEqual(@as(u8, 0x58), sc[142 + payload.len]);
-    try std.testing.expectEqualSlices(u8, &loader, sc[143 + payload.len ..]);
+    try std.testing.expectEqual(@as(u32, wire.elf_info_len + payload.len), rd32(sc, wire.instlen_off));
+    try std.testing.expectEqual(@as(u32, 0x3000), rd32(sc, wire.info_off + wire.rawlen_off));
+    try std.testing.expectEqual(@as(u32, payload.len), rd32(sc, wire.info_off + wire.packlen_off));
+    try std.testing.expectEqual(@as(u8, 0x41), sc[wire.elf_header_len + payload.len]);
+    try std.testing.expectEqual(@as(u8, 0x58), sc[wire.elf_header_len + payload.len + 1]);
+    try std.testing.expectEqualSlices(u8, &loader, sc[wire.elf_header_len + payload.len + 2 ..]);
 
     const parsed = try env.parse(sc);
     try std.testing.expectEqual(env.Kind.elf, parsed.kind);
@@ -162,12 +164,12 @@ test "parse rejects malformed envelopes" {
 
     const bad_trailer = try allocator.dupe(u8, sc);
     defer allocator.free(bad_trailer);
-    bad_trailer[142 + payload.len] = 0x90;
+    bad_trailer[wire.pe_header_len + payload.len] = 0x90;
     try std.testing.expectError(error.BadTrailer, env.parse(bad_trailer));
 
     const zero_pack = try allocator.dupe(u8, sc);
     defer allocator.free(zero_pack);
-    zero_pack[9] = 0;
+    zero_pack[wire.info_off + wire.packlen_off] = 0;
     try std.testing.expectError(error.BadPackLen, env.parse(zero_pack));
 
     const truncated = try allocator.dupe(u8, sc[0 .. sc.len - 1]);
@@ -213,11 +215,11 @@ test "i386 ELF envelope uses pop eax and cdecl stack layout" {
     const sc = try encodeCase(.elf, .x86, false, 0x7000, &payload, &loader);
     defer allocator.free(sc);
 
-    try std.testing.expectEqual(@as(usize, 141 + payload.len + 1 + loader.len), sc.len);
+    try std.testing.expectEqual(wire.elf_header_len + payload.len + 1 + loader.len, sc.len);
     try std.testing.expectEqual(@as(u8, 0xE8), sc[0]);
-    try std.testing.expectEqual(@as(u32, 136 + payload.len), rd32(sc, 1));
-    try std.testing.expectEqual(@as(u8, wire.pop_elf_x86), sc[141 + payload.len]);
-    try std.testing.expectEqualSlices(u8, &loader, sc[142 + payload.len ..]);
+    try std.testing.expectEqual(@as(u32, wire.elf_info_len + payload.len), rd32(sc, wire.instlen_off));
+    try std.testing.expectEqual(@as(u8, wire.pop_elf_x86), sc[wire.elf_header_len + payload.len]);
+    try std.testing.expectEqualSlices(u8, &loader, sc[wire.elf_header_len + payload.len + 1 ..]);
 
     const parsed = try env.parse(sc);
     try std.testing.expectEqual(env.Kind.elf, parsed.kind);
@@ -235,7 +237,7 @@ test "ARM64 ELF envelope passes info in x4" {
 
     const header_len = wire.elf_header_len_for(.arm64);
     const loader_off = wire.elf_loader_offset(.arm64, payload.len);
-    try std.testing.expectEqual(@as(usize, 152), loader_off);
+    try std.testing.expectEqual(wire.align4(header_len + payload.len), loader_off);
     try std.testing.expectEqual(@as(u32, wire.arm64_adr_x4_info), rd32(sc, 0));
     const branch = rd32(sc, 4);
     try std.testing.expectEqual(@as(u32, wire.arm64_branch_opcode), branch & 0xFC00_0000);
@@ -259,7 +261,7 @@ test "RISC-V ELF envelope preserves arguments and jumps to loader" {
 
     const header_len = wire.elf_header_len_for(.riscv64);
     const loader_off = wire.elf_loader_offset(.riscv64, payload.len);
-    try std.testing.expectEqual(@as(usize, 160), loader_off);
+    try std.testing.expectEqual(wire.align4(header_len + payload.len), loader_off);
     try std.testing.expectEqual(@as(u32, wire.riscv_auipc_a4_0), rd32(sc, 0));
     try std.testing.expectEqual(@as(u32, wire.riscv_addi_a4_a4_16), rd32(sc, 4));
     const auipc = rd32(sc, 8);

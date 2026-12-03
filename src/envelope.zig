@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const wire = @import("wire");
+const loader_meta = @import("loader_meta");
 
 pub const Kind = enum { pe, elf };
 pub const Arch = wire.Arch;
@@ -33,6 +34,14 @@ pub const pe_info_len = wire.pe_info_len;
 pub const elf_info_len = wire.elf_info_len;
 pub const pe_header_len = wire.pe_header_len;
 pub const elf_header_len = wire.elf_header_len;
+
+pub const Layout = struct {
+    seed: u64 = 0,
+    source_hash: u32,
+    output_hash: u32,
+    junk_count: u16 = 0,
+    flags: u16 = 0,
+};
 
 pub const EncodeError = error{
     BufferTooSmall,
@@ -63,15 +72,31 @@ inline fn writeInfo(
     packlen: usize,
     key: *const [key_len]u8,
     wipe: bool,
+    layout: Layout,
 ) void {
     wire.wr32(buf, info_off + wire.rawlen_off, @intCast(rawlen));
     wire.wr32(buf, info_off + wire.packlen_off, @intCast(packlen));
     @memcpy(buf[info_off + wire.key_off ..][0..key_len], key);
     if (kind == .pe) buf[info_off + wire.wipe_off] = if (wipe) 1 else 0;
+    const layout_off = info_off + layoutOffset(kind);
+    @memcpy(buf[layout_off..][0..4], "LMP1");
+    std.mem.writeInt(u64, buf[layout_off + wire.layout_seed_off ..][0..8], layout.seed, .little);
+    std.mem.writeInt(u32, buf[layout_off + wire.layout_source_hash_off ..][0..4], layout.source_hash, .little);
+    std.mem.writeInt(u32, buf[layout_off + wire.layout_output_hash_off ..][0..4], layout.output_hash, .little);
+    std.mem.writeInt(u16, buf[layout_off + wire.layout_junk_count_off ..][0..2], layout.junk_count, .little);
+    std.mem.writeInt(u16, buf[layout_off + wire.layout_flags_off ..][0..2], layout.flags, .little);
+}
+
+inline fn layoutOffset(kind: Kind) usize {
+    return switch (kind) {
+        .pe => wire.layout_meta_off_pe,
+        .elf => wire.layout_meta_off_elf,
+    };
 }
 
 /// Write one envelope into `buf`. `payload` is XORed in place, matching the
-/// generator's ownership model. Returns the exact encoded slice.
+/// generator's ownership model. The default layout record describes a raw,
+/// unmodified loader and is primarily useful for tests and synthetic callers.
 pub fn encode(
     buf: []u8,
     kind: Kind,
@@ -81,6 +106,25 @@ pub fn encode(
     wipe: bool,
     loader: []const u8,
     arch: Arch,
+) EncodeError![]u8 {
+    const hash = loader_meta.fnv1a(loader);
+    return encodeWithLayout(buf, kind, rawlen, payload, key, wipe, loader, arch, .{
+        .source_hash = hash,
+        .output_hash = hash,
+    });
+}
+
+/// Write one envelope and its compact loader-layout provenance record.
+pub fn encodeWithLayout(
+    buf: []u8,
+    kind: Kind,
+    rawlen: usize,
+    payload: []u8,
+    key: *const [key_len]u8,
+    wipe: bool,
+    loader: []const u8,
+    arch: Arch,
+    layout: Layout,
 ) EncodeError![]u8 {
     if (rawlen > std.math.maxInt(u32) or payload.len > std.math.maxInt(u32)) return error.TooLarge;
     if (!supports(kind, arch)) return error.UnsupportedArch;
@@ -95,7 +139,7 @@ pub fn encode(
 
         wire.wr32(buf, 0, wire.arm64_adr_x0_info);
         wire.wr32(buf, 4, wire.arm64_branch_opcode | @as(u32, @intCast(branch_delta >> 2)));
-        writeInfo(buf, wire.arm64_info_off, kind, rawlen, payload.len, key, wipe);
+        writeInfo(buf, wire.arm64_info_off, kind, rawlen, payload.len, key, wipe, layout);
 
         var off: usize = wire.arm64_pe_header_len;
         @memcpy(buf[off .. off + payload.len], payload);
@@ -115,7 +159,7 @@ pub fn encode(
 
         wire.wr32(buf, 0, wire.arm64_adr_x4_info);
         wire.wr32(buf, 4, wire.arm64_branch_opcode | @as(u32, @intCast(branch_delta >> 2)));
-        writeInfo(buf, info_off, kind, rawlen, payload.len, key, wipe);
+        writeInfo(buf, info_off, kind, rawlen, payload.len, key, wipe, layout);
 
         @memcpy(buf[header_len .. header_len + payload.len], payload);
         @memset(buf[header_len + payload.len .. loader_off], 0);
@@ -138,7 +182,7 @@ pub fn encode(
         wire.wr32(buf, 4, wire.riscv_addi_a4_a4_16);
         wire.wr32(buf, 8, wire.riscv_auipc_opcode | (hi20 << 12) | (5 << 7));
         wire.wr32(buf, 12, wire.riscv_jalr_opcode | (lo_bits << 20) | (5 << 15));
-        writeInfo(buf, info_off, kind, rawlen, payload.len, key, wipe);
+        writeInfo(buf, info_off, kind, rawlen, payload.len, key, wipe, layout);
 
         @memcpy(buf[header_len .. header_len + payload.len], payload);
         @memset(buf[header_len + payload.len .. loader_off], 0);
@@ -156,13 +200,9 @@ pub fn encode(
 
     buf[0] = wire.call_opcode;
     wire.wr32(buf, wire.instlen_off, @intCast(instlen));
-    writeInfo(buf, wire.info_off, kind, rawlen, payload.len, key, wipe);
+    writeInfo(buf, wire.info_off, kind, rawlen, payload.len, key, wipe, layout);
 
-    var off: usize = wire.info_off + wire.key_off + key_len;
-    if (kind == .pe) {
-        buf[off] = if (wipe) 1 else 0;
-        off += 1;
-    }
+    var off: usize = wire.info_off + info_len;
     @memcpy(buf[off .. off + payload.len], payload);
     off += payload.len;
 
@@ -200,6 +240,7 @@ pub const Parsed = struct {
     key: *const [key_len]u8,
     /// PE only: header wipe flag. ELF envelopes do not carry this field.
     wipe: ?u8,
+    layout: Layout,
     payload: []const u8,
     loader: []const u8,
     header_len: usize,
@@ -212,8 +253,22 @@ pub const ParseError = error{
     BadInstLen,
     BadPackLen,
     BadTrailer,
+    BadLayout,
     Truncated,
 };
+
+fn readLayout(sc: []const u8, info_off: usize, kind: Kind) ParseError!Layout {
+    const off = info_off + layoutOffset(kind);
+    if (off + wire.layout_meta_len > sc.len) return error.TooSmall;
+    if (!std.mem.eql(u8, sc[off..][0..4], "LMP1")) return error.BadLayout;
+    return .{
+        .seed = std.mem.readInt(u64, sc[off + wire.layout_seed_off ..][0..8], .little),
+        .source_hash = std.mem.readInt(u32, sc[off + wire.layout_source_hash_off ..][0..4], .little),
+        .output_hash = std.mem.readInt(u32, sc[off + wire.layout_output_hash_off ..][0..4], .little),
+        .junk_count = std.mem.readInt(u16, sc[off + wire.layout_junk_count_off ..][0..2], .little),
+        .flags = std.mem.readInt(u16, sc[off + wire.layout_flags_off ..][0..2], .little),
+    };
+}
 
 /// Validate and split a generated shellcode envelope. The payload is left
 /// encrypted; use `key` to XOR it before decompression.
@@ -253,6 +308,7 @@ pub fn parse(sc: []const u8) ParseError!Parsed {
             .packlen = packlen,
             .key = key,
             .wipe = if (kind == .pe) sc[info_off + wire.wipe_off] else null,
+            .layout = try readLayout(sc, info_off, kind),
             .payload = sc[header_len .. header_len + packlen],
             .loader = sc[loader_off..],
             .header_len = header_len,
@@ -294,6 +350,7 @@ pub fn parse(sc: []const u8) ParseError!Parsed {
             .packlen = packlen,
             .key = key,
             .wipe = null,
+            .layout = try readLayout(sc, info_off, .elf),
             .payload = sc[header_len .. header_len + packlen],
             .loader = sc[loader_off..],
             .header_len = header_len,
@@ -333,6 +390,7 @@ pub fn parse(sc: []const u8) ParseError!Parsed {
             .packlen = packlen,
             .key = key,
             .wipe = sc[wire.info_off + wire.wipe_off],
+            .layout = try readLayout(sc, wire.info_off, .pe),
             .payload = sc[pe_header_len .. pe_header_len + packlen],
             .loader = sc[loader_off..],
             .header_len = pe_header_len,
@@ -367,6 +425,7 @@ pub fn parse(sc: []const u8) ParseError!Parsed {
             .packlen = packlen,
             .key = key,
             .wipe = null,
+            .layout = try readLayout(sc, wire.info_off, .elf),
             .payload = sc[elf_header_len .. elf_header_len + packlen],
             .loader = sc[loader_off..],
             .header_len = elf_header_len,

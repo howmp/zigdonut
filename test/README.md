@@ -70,8 +70,9 @@ test/
 - `args_test.zig`：生成器 CLI 默认值、选项、缺值、未知选项、位置参数。
 - `dotnetblob_test.zig`：blob 写/解析往返、args 0/8100/8101、名称 255/256、
   截断、超长 assembly 长度、错误 magic/version/type、runtime 候选顺序。
-- `envelope_test.zig`：PE x86/x64/ARM64、Linux x86/x64/ARM64/RISC-V 64 信封偏移、wipe、loader 尾部、
-  损坏信封错误。
+- `envelope_test.zig`：PE x86/x64/ARM64、Linux x86/x64/ARM64/RISC-V 64 信封偏移、wipe、layout 记录、
+  loader 尾部、损坏信封错误。
+- `loader_mutate_test.zig`：合成 x64/ARM64/RISC-V CFG 的基本块重排、x86 短跳转与 RISC-V 压缩跳转扩展、垃圾插入和分支目标修复。
 - `netpe_test.zig`：合成 PE32/PE32+、COM/BSJB、RVA 在 headers/越界、
   mixed-mode、坏头、runtime 截断。
 - `depack_test.zig`：apultra 压缩→`aP_depack` 解压 round-trip（1 B–1 MiB）
@@ -81,7 +82,7 @@ test/
 
 `check_shellcode` 对六个 DLL 的 `go..goEnd` 执行：
 
-1. 与 `src/bin/*.sc` 逐字节比较；
+1. 与 `src/bin/*.sc` 中 trailer 之前的可执行 loader 字节逐字节比较；
 2. 范围内不得有基址重定位；
 3. 切出的代码里不得出现指向镜像外（`.rdata` 等）的绝对地址；
 4. 不得引用 `chkstk`；
@@ -95,9 +96,10 @@ Linux 上还会调用 `objdump -d`，检查 `[go, goEnd)` 内的 RIP-relative
 Linux（`run_linux.sh`）：
 
 - PE64/PE32/`-w` → `peloader_x64.sc` / `peloader_x86.sc`，解包后与输入逐字节一致；
+  同时校验多态 loader 已不同于原始 `.sc`；
 - Zig 交叉编译 ARM64 PE/.NET → `peloader_arm64.sc` / `dotnetloader_arm64.sc`，生成并检查 ARM64 envelope；
 - PE/ELF 生成阶段结构校验，以及不可压缩输入拒绝；
-- `test_elf` → `elfloader_x64.sc`，并覆盖 600 个参数；
+- `test_elf` → `elfloader_x64.sc`，校验多态 loader 已变化，并覆盖 600 个参数执行；
 - `test_elf-x86` / `test_elf-arm64` / `test_elf-riscv64` → 对应 loader；
   安装 QEMU user-mode 时用 `qemu-i386` / `qemu-aarch64` / `qemu-riscv64`
   执行并校验 auxv/参数；
@@ -159,6 +161,9 @@ Windows ARM64（`run_windows_arm64.ps1`，GitHub `windows-11-arm` runner）：
 - `aP_depack` 没有输出长度和错误码，损坏输入测试只保证宿主进程不越界；
   后续可增加带边界的包装。
 - `.sc` 使用随机 XOR key，测试比较解包后的 payload，不直接 diff 整个 `.sc`。
+- `--loader-file` 接受合并后的 `.sc` bundle，比较其中 loader 源摘要而不是
+  最终多态字节；`--loader-source-out` 可导出 bundle 中的可执行源段，需要
+  查看最终 loader 时使用 `inspect_sc --loader-out <path>`。
 - shellcode 可能被 AV/EDR 拦截；Windows 测试机需给工作目录加排除项。
 - ARM64 loader 由 Linux CI 交叉编译并做静态检查，同时由 GitHub Actions 的
   `windows-11-arm` runner 做原生执行回归。

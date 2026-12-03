@@ -5,7 +5,9 @@
 //!
 //! Options:
 //!   --raw-out <path>          write the decompressed payload
-//!   --loader-file <path>      require the embedded loader to match this file
+//!   --loader-file <path>      require the embedded loader provenance hash to match this bundled loader
+//!   --loader-source-out <p>   write the executable source bytes from --loader-file
+//!   --loader-out <path>       write the transformed loader bytes
 //!   --expect-kind pe|elf
 //!   --expect-arch x86|x64|arm64|riscv64
 //!   --expect-wipe 0|1
@@ -21,6 +23,7 @@ const std = @import("std");
 const env = @import("envelope");
 const blob = @import("dotnetblob");
 const depack = @import("depack");
+const loader_meta = @import("loader_meta");
 
 const allocator = std.heap.page_allocator;
 
@@ -28,6 +31,8 @@ const Options = struct {
     file: []const u8 = "",
     raw_out: ?[]const u8 = null,
     loader_file: ?[]const u8 = null,
+    loader_source_out: ?[]const u8 = null,
+    loader_out: ?[]const u8 = null,
     expect_kind: ?env.Kind = null,
     expect_arch: ?env.Arch = null,
     expect_wipe: ?u8 = null,
@@ -47,7 +52,7 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
 
 fn usage() noreturn {
     std.debug.print(
-        \\usage: inspect_sc <file.sc> [--raw-out <path>] [--loader-file <path>]
+        \\usage: inspect_sc <file.sc> [--raw-out <path>] [--loader-file <path>] [--loader-source-out <path>] [--loader-out <path>]
         \\       [--expect-kind pe|elf] [--expect-arch x86|x64|arm64|riscv64] [--expect-wipe 0|1] [--expect-type 1|2]
         \\       [--expect-runtime <s>] [--expect-domain <s>] [--expect-class <s>]
         \\       [--expect-method <s>] [--expect-args-len <n>] [--expect-asm-len <n>]
@@ -72,6 +77,10 @@ fn parseArgs() Options {
             opts.raw_out = needValue(args, &i);
         } else if (std.mem.eql(u8, a, "--loader-file")) {
             opts.loader_file = needValue(args, &i);
+        } else if (std.mem.eql(u8, a, "--loader-source-out")) {
+            opts.loader_source_out = needValue(args, &i);
+        } else if (std.mem.eql(u8, a, "--loader-out")) {
+            opts.loader_out = needValue(args, &i);
         } else if (std.mem.eql(u8, a, "--expect-kind")) {
             const v = needValue(args, &i);
             if (std.mem.eql(u8, v, "pe")) {
@@ -119,7 +128,7 @@ fn parseArgs() Options {
             opts.file = a;
         }
     }
-    if (opts.file.len == 0) usage();
+    if (opts.file.len == 0 or (opts.loader_source_out != null and opts.loader_file == null)) usage();
     return opts;
 }
 
@@ -155,11 +164,20 @@ pub fn main() !void {
         if (wipe != actual) fail("wipe: expected {d}, got {d}", .{ wipe, actual });
     }
     if (opts.loader_file) |loader_path| {
-        const expected = readFile(loader_path);
-        defer allocator.free(expected);
-        if (!std.mem.eql(u8, expected, parsed.loader)) {
-            fail("loader: {s} does not match embedded loader ({d} vs {d} bytes)", .{
-                loader_path, expected.len, parsed.loader.len,
+        const artifact = readFile(loader_path);
+        defer allocator.free(artifact);
+        const bundle = loader_meta.splitBundle(artifact) catch |err| {
+            fail("loader bundle {s}: {s}", .{ loader_path, @errorName(err) });
+        };
+        if (opts.loader_source_out) |source_path| {
+            std.fs.cwd().writeFile(.{ .sub_path = source_path, .data = bundle.source }) catch |err| {
+                fail("write {s}: {s}", .{ source_path, @errorName(err) });
+            };
+        }
+        const expected_hash = fnv1a(bundle.source);
+        if (expected_hash != parsed.layout.source_hash) {
+            fail("loader: {s} source hash 0x{x:0>8} does not match embedded source hash 0x{x:0>8}", .{
+                loader_path, expected_hash, parsed.layout.source_hash,
             });
         }
     }
@@ -178,15 +196,25 @@ pub fn main() !void {
             fail("write {s}: {s}", .{ raw_path, @errorName(err) });
         };
     }
+    if (opts.loader_out) |loader_path| {
+        std.fs.cwd().writeFile(.{ .sub_path = loader_path, .data = parsed.loader }) catch |err| {
+            fail("write {s}: {s}", .{ loader_path, @errorName(err) });
+        };
+    }
 
     const stdout = std.io.getStdOut().writer();
-    try stdout.print("kind={s} arch={s} wipe={s} rlen={d} packlen={d} loader_len={d}\n", .{
+    try stdout.print("kind={s} arch={s} wipe={s} rlen={d} packlen={d} loader_len={d} layout_seed=0x{x} loader_src=0x{x:0>8} loader_out=0x{x:0>8} junk={d} layout_flags=0x{x}\n", .{
         @tagName(parsed.kind),
         @tagName(parsed.arch),
         if (parsed.wipe) |w| if (w != 0) "1" else "0" else "-",
         parsed.rawlen,
         parsed.packlen,
         parsed.loader.len,
+        parsed.layout.seed,
+        parsed.layout.source_hash,
+        parsed.layout.output_hash,
+        parsed.layout.junk_count,
+        parsed.layout.flags,
     });
 
     if (parsed.kind == .pe) {
@@ -233,4 +261,13 @@ pub fn main() !void {
 
 fn rd16(p: []const u8, off: usize) u16 {
     return @as(u16, p[off]) | (@as(u16, p[off + 1]) << 8);
+}
+
+fn fnv1a(data: []const u8) u32 {
+    var h: u32 = 0x811c9dc5;
+    for (data) |b| {
+        h ^= b;
+        h *%= 0x01000193;
+    }
+    return h;
 }

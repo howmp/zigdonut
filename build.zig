@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const carve = @import("src/carve.zig");
+const loader_meta = @import("src/loader_meta.zig");
+const loader_meta_gen = @import("src/loader_meta_gen.zig");
 comptime {
     if (builtin.zig_version.major != 0 or builtin.zig_version.minor != 13) {
         @compileError("zigdonut requires Zig 0.13.x (see README.md)");
@@ -99,6 +101,7 @@ pub fn build(b: *std.Build) void {
         });
         gen.root_module.unwind_tables = false;
         addWire(b, &gen.root_module);
+        addLoaderMeta(b, &gen.root_module);
         addApultra(gen);
         // Every generator embeds the PE/.NET loaders and all ELF loaders.
         gen.step.dependOn(peloaders_step);
@@ -118,6 +121,7 @@ pub fn build(b: *std.Build) void {
         });
         gen.root_module.unwind_tables = false;
         addWire(b, &gen.root_module);
+        addLoaderMeta(b, &gen.root_module);
         addApultra(gen);
         gen.step.dependOn(peloaders_step);
         gen.step.dependOn(elfloaders_step);
@@ -135,6 +139,7 @@ pub fn build(b: *std.Build) void {
         });
         gen.root_module.unwind_tables = false;
         addWire(b, &gen.root_module);
+        addLoaderMeta(b, &gen.root_module);
         addApultra(gen);
         gen.step.dependOn(peloaders_step);
         gen.step.dependOn(elfloaders_step);
@@ -163,6 +168,7 @@ pub fn build(b: *std.Build) void {
     addUnitTest(b, test_unit_step, "test/unit/args_test.zig", unit_target, false);
     addUnitTest(b, test_unit_step, "test/unit/dotnetblob_test.zig", unit_target, false);
     addUnitTest(b, test_unit_step, "test/unit/envelope_test.zig", unit_target, false);
+    addUnitTest(b, test_unit_step, "test/unit/loader_mutate_test.zig", unit_target, false);
     addUnitTest(b, test_unit_step, "test/unit/netpe_test.zig", unit_target, false);
     addUnitTest(b, test_unit_step, "test/unit/depack_test.zig", unit_target, true);
 
@@ -186,6 +192,9 @@ pub fn build(b: *std.Build) void {
         .target = unit_target,
         .optimize = .Debug,
     });
+    check_shellcode.root_module.addImport("loader_meta", b.createModule(.{
+        .root_source_file = b.path("src/loader_meta.zig"),
+    }));
     const check_run = b.addRunArtifact(check_shellcode);
     check_run.step.dependOn(b.getInstallStep());
     inline for ([_][2][]const u8{
@@ -383,7 +392,8 @@ fn addElfShellcodeLoader(b: *std.Build, step: *std.Build.Step, arch: ArchSpec) v
     so.root_module.strip = true;
     addWire(b, &so.root_module);
     const install = b.addInstallArtifact(so, .{});
-    const carve_step = GenElfShellCode.create(b, install, elfShellcodePath(arch));
+    const sc_path = elfShellcodePath(arch);
+    const carve_step = GenElfShellCode.create(b, install, sc_path);
     step.dependOn(&carve_step.step);
 }
 
@@ -455,16 +465,23 @@ fn addWire(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("wire", b.createModule(.{ .root_source_file = b.path("src/wire.zig") }));
 }
 
+fn addLoaderMeta(b: *std.Build, module: *std.Build.Module) void {
+    module.addImport("loader_meta", b.createModule(.{ .root_source_file = b.path("src/loader_meta.zig") }));
+}
+
 /// Map the project's `src/` files as modules so test roots can
 /// `@import("pe")` etc. instead of escaping their module directory.
 /// They all share one `wire` module instance to avoid Zig's
 /// "file exists in multiple modules" error.
 fn addSrcImports(b: *std.Build, module: *std.Build.Module) void {
     const wire = b.createModule(.{ .root_source_file = b.path("src/wire.zig") });
+    const loader_meta_module = b.createModule(.{ .root_source_file = b.path("src/loader_meta.zig") });
     module.addImport("wire", wire);
-    inline for (.{ "args", "arm64reloc", "depack", "dotnetabi", "dotnetblob", "elf", "envelope", "netpe", "pe" }) |name| {
+    module.addImport("loader_meta", loader_meta_module);
+    inline for (.{ "args", "arm64reloc", "depack", "dotnetabi", "dotnetblob", "elf", "envelope", "loader_mutate", "netpe", "pe" }) |name| {
         const m = b.createModule(.{ .root_source_file = b.path("src/" ++ name ++ ".zig") });
         m.addImport("wire", wire);
+        m.addImport("loader_meta", loader_meta_module);
         module.addImport(name, m);
     }
 }
@@ -513,9 +530,7 @@ fn genShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror!vo
     const shellcode = carve.extractPe(inst, is64) catch |err| {
         return step.fail("carve {s}: {s}", .{ inst_path, @errorName(err) });
     };
-    std.fs.cwd().writeFile(.{ .sub_path = c.sc_path, .data = shellcode }) catch |err| {
-        return step.fail("write {s}: {s}", .{ c.sc_path, @errorName(err) });
-    };
+    try writeLoaderBundle(step, inst_path, c.sc_path, shellcode, cpu_arch);
 }
 
 /// gen shellcode
@@ -553,9 +568,8 @@ fn genElfShellCode(step: *std.Build.Step, prog_node: std.Progress.Node) anyerror
     const shellcode = carve.extractElf(inst) catch |err| {
         return step.fail("carve {s}: {s}", .{ inst_path, @errorName(err) });
     };
-    std.fs.cwd().writeFile(.{ .sub_path = c.sc_path, .data = shellcode }) catch |err| {
-        return step.fail("write {s}: {s}", .{ c.sc_path, @errorName(err) });
-    };
+    const cpu_arch = c.install.artifact.root_module.resolved_target.?.result.cpu.arch;
+    try writeLoaderBundle(step, inst_path, c.sc_path, shellcode, cpu_arch);
 }
 
 /// gen elf shellcode
@@ -580,3 +594,39 @@ const GenElfShellCode = struct {
         return self;
     }
 };
+
+fn loaderMetaArch(cpu_arch: std.Target.Cpu.Arch) loader_meta.Arch {
+    return switch (cpu_arch) {
+        .x86 => .x86,
+        .x86_64 => .x64,
+        .aarch64 => .arm64,
+        .riscv64 => .riscv64,
+        else => .none,
+    };
+}
+
+fn writeLoaderBundle(
+    step: *std.Build.Step,
+    inst_path: []const u8,
+    sc_path: []const u8,
+    shellcode: []const u8,
+    cpu_arch: std.Target.Cpu.Arch,
+) !void {
+    const allocator = step.owner.allocator;
+    const arch = loaderMetaArch(cpu_arch);
+    const metadata = loader_meta_gen.generate(allocator, inst_path, shellcode, arch) catch |err| blk: {
+        if (builtin.os.tag == .linux and arch != .none) {
+            return step.fail("generate loader metadata for {s}: {s}", .{ inst_path, @errorName(err) });
+        }
+        std.debug.print("warning: loader metadata for {s} is unavailable ({s}), keeping raw loader\n", .{ inst_path, @errorName(err) });
+        break :blk try loader_meta_gen.unsupported(allocator, arch, shellcode);
+    };
+    defer allocator.free(metadata);
+    const bundle = loader_meta.packBundle(allocator, shellcode, metadata) catch |err| {
+        return step.fail("bundle loader metadata for {s}: {s}", .{ inst_path, @errorName(err) });
+    };
+    defer allocator.free(bundle);
+    std.fs.cwd().writeFile(.{ .sub_path = sc_path, .data = bundle }) catch |err| {
+        return step.fail("write {s}: {s}", .{ sc_path, @errorName(err) });
+    };
+}

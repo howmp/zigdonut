@@ -17,6 +17,7 @@ test "defaults: infile outfile uses x64 and no wipe" {
     try std.testing.expectEqualStrings("", opts.args);
     try std.testing.expectEqualStrings("", opts.runtime);
     try std.testing.expectEqualStrings("", opts.domain);
+    try std.testing.expect(!opts.seed_set);
 }
 
 test "-w sets wipe flag" {
@@ -57,6 +58,16 @@ test "-c -m -p -r -d keep their values" {
     try std.testing.expectEqualStrings("demo", opts.domain);
 }
 
+test "-s accepts decimal and hexadecimal seeds" {
+    const decimal = try cli.parse(&.{ "zigdonut", "-s", "1234", "in.bin", "out.sc" });
+    try std.testing.expect(decimal.seed_set);
+    try std.testing.expectEqual(@as(u64, 1234), decimal.seed);
+
+    const hex = try cli.parse(&.{ "zigdonut", "--seed", "0x1234", "in.bin", "out.sc" });
+    try std.testing.expect(hex.seed_set);
+    try std.testing.expectEqual(@as(u64, 0x1234), hex.seed);
+}
+
 test "-h and --help stop parsing" {
     const short = try cli.parse(&.{ "zigdonut", "-h", "ignored" });
     try std.testing.expect(short.help);
@@ -81,6 +92,10 @@ test "wrong positional count is rejected" {
 
 test "bad -a value is rejected" {
     try std.testing.expectError(error.BadArch, cli.parse(&.{ "zigdonut", "-a", "arm", "in", "out" }));
+}
+
+test "bad seed is rejected" {
+    try std.testing.expectError(error.BadSeed, cli.parse(&.{ "zigdonut", "-s", "nope", "in", "out" }));
 }
 
 test "empty argv is rejected" {

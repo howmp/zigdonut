@@ -1,13 +1,14 @@
 //! Shellcode envelope layout shared by the generator and every loader.
 //!
-//!   x86/x64: E8 <instlen> | rawlen | packlen | key[128] | [wipe] | payload | pop | loader
+//!   x86/x64: E8 <instlen> | rawlen | packlen | key[128] | [wipe] | layout_meta | payload | pop | loader
 //!   ARM64:   ADR x0/x4, info | B loader | info | payload | padding | loader
 //!   RISC-V:  AUIPC a4, 0 | ADDI a4, a4, 16 | AUIPC t0, hi | JALR x0, lo(t0)
 //!            | info | payload | padding | loader
 //!
-//! PE payloads carry a header-wipe flag, ELF payloads do not.  All offsets are
-//! relative to the info block, i.e. the address the loader receives after the
-//! `call`/`pop` sequence consumed the envelope header.
+//! PE payloads carry a header-wipe flag, ELF payloads do not. Both carry a
+//! compact loader-layout record used by inspection and reproducibility. All
+//! offsets are relative to the info block, i.e. the address the loader receives
+//! after the `call`/`pop` sequence consumed the envelope header.
 //!
 //! The loaders run as carved shellcode, so helpers here must stay `inline`:
 //! an out-of-line function could be emitted outside the `go..goEnd` range and
@@ -29,23 +30,31 @@ pub const rawlen_off: usize = 0;
 pub const packlen_off: usize = 4;
 pub const key_off: usize = 8;
 pub const wipe_off: usize = key_off + key_len; // PE only
-pub const payload_off_pe: usize = wipe_off + 1;
-pub const payload_off_elf: usize = key_off + key_len;
+pub const layout_meta_len: usize = 24;
+pub const layout_seed_off: usize = 4;
+pub const layout_source_hash_off: usize = 12;
+pub const layout_output_hash_off: usize = 16;
+pub const layout_junk_count_off: usize = 20;
+pub const layout_flags_off: usize = 22;
+pub const layout_meta_off_pe: usize = wipe_off + 1;
+pub const layout_meta_off_elf: usize = key_off + key_len;
+pub const payload_off_pe: usize = layout_meta_off_pe + layout_meta_len;
+pub const payload_off_elf: usize = layout_meta_off_elf + layout_meta_len;
 
-pub const pe_info_len: usize = payload_off_pe; // 137
-pub const elf_info_len: usize = payload_off_elf; // 136
+pub const pe_info_len: usize = payload_off_pe; // 161
+pub const elf_info_len: usize = payload_off_elf; // 160
 
 /// `E8` plus the u32 instruction length.
 pub const call_len: usize = 5;
 /// Start of the info block relative to the whole envelope.
 pub const info_off: usize = call_len;
-pub const pe_header_len: usize = info_off + pe_info_len; // 142
-pub const elf_header_len: usize = info_off + elf_info_len; // 141
+pub const pe_header_len: usize = info_off + pe_info_len; // 166
+pub const elf_header_len: usize = info_off + elf_info_len; // 165
 
 /// ARM64 entry stub: `adr x0, info; b loader`.
 pub const arm64_stub_len: usize = 8;
 pub const arm64_info_off: usize = arm64_stub_len;
-pub const arm64_pe_header_len: usize = arm64_info_off + pe_info_len; // 145
+pub const arm64_pe_header_len: usize = arm64_info_off + pe_info_len; // 169
 pub const arm64_adr_x0_info: u32 = 0x10000040;
 /// Linux entry stub: `ADR x4, info`; the SysV data argument is fifth.
 pub const arm64_adr_x4_info: u32 = 0x10000044;

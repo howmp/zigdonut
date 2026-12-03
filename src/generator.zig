@@ -2,6 +2,8 @@ const std = @import("std");
 const cli = @import("args.zig");
 const dotnetblob = @import("dotnetblob.zig");
 const envelope = @import("envelope.zig");
+const loader_meta_mod = @import("loader_meta");
+const loader_mutate = @import("loader_mutate.zig");
 const netpe = @import("netpe.zig");
 const pe = @import("pe.zig");
 const validate = @import("validate.zig");
@@ -27,6 +29,7 @@ fn usage() void {
         \\  -p <args>          command line passed to Main/method (max 8100)
         \\  -r <runtime>       CLR runtime version (default from metadata)
         \\  -d <domain>        AppDomain name (default: use default domain)
+        \\  -s <seed>          loader layout seed (decimal or 0x-prefixed)
         \\  -h                 help
         \\
     , .{});
@@ -164,7 +167,7 @@ fn writePeShellCode(data: []const u8, kind: validate.PeKind, opts: *const cli.Op
         .x64 => peloader64,
         .arm64 => peloaderArm64,
     };
-    try writePacked(.pe, data, opts.outfile, loader_sc, peArch(kind), opts.wipe_header);
+    try writePacked(.pe, data, opts.outfile, loader_sc, peArch(kind), opts.wipe_header, if (opts.seed_set) opts.seed else null);
 }
 
 fn writeElfShellCode(data: []const u8, kind: validate.ElfKind, opts: *const cli.Options) !void {
@@ -180,7 +183,7 @@ fn writeElfShellCode(data: []const u8, kind: validate.ElfKind, opts: *const cli.
         .arm64 => .arm64,
         .riscv64 => .riscv64,
     };
-    try writePacked(.elf, data, opts.outfile, loader_sc, arch, false);
+    try writePacked(.elf, data, opts.outfile, loader_sc, arch, false, if (opts.seed_set) opts.seed else null);
 }
 
 fn writeDotnetShellCode(data: []const u8, info: netpe.DotnetInfo, opts: *const cli.Options) !void {
@@ -231,19 +234,20 @@ fn writeDotnetShellCode(data: []const u8, info: netpe.DotnetInfo, opts: *const c
         .x64 => dotnetloader64,
         .arm64 => dotnetloaderArm64,
     };
-    try writePacked(.pe, blob, opts.outfile, loader_sc, cliArch(selected_arch), false);
+    try writePacked(.pe, blob, opts.outfile, loader_sc, cliArch(selected_arch), false, if (opts.seed_set) opts.seed else null);
 }
 
 /// Compress `data` and write the shared architecture-specific entry stub,
-/// payload, and loader envelope. The payload is XORed in place by
-/// `envelope.encode`.
+/// payload, and mutated loader envelope. `loader_artifact` is the single-file
+/// `.sc` bundle containing executable bytes followed by SCM1 metadata.
 fn writePacked(
     kind: envelope.Kind,
     data: []const u8,
     outpath: []const u8,
-    loader_sc: []const u8,
+    loader_artifact: []const u8,
     arch: envelope.Arch,
     wipe_header: bool,
+    layout_seed: ?u64,
 ) !void {
     std.debug.print("compress...\n", .{});
     const zipdata = try ap_compress(data);
@@ -255,11 +259,26 @@ fn writePacked(
     std.posix.getrandom(&key) catch unreachable;
     std.debug.print("key: {s}\n", .{std.fmt.fmtSliceHexLower(&key)});
 
-    const total = envelope.encodedLen(kind, zipdata.len, loader_sc.len, arch);
+    const loader_bundle = try loader_meta_mod.splitBundle(loader_artifact);
+    const mutated_loader = try loader_mutate.mutate(allocator, loader_bundle.source, loader_bundle.metadata, arch, layout_seed);
+    defer allocator.free(mutated_loader.bytes);
+    std.debug.print(
+        "loader layout: seed=0x{x} junk={} blocks={} {}->{} bytes\n",
+        .{ mutated_loader.seed, mutated_loader.junk_count, mutated_loader.block_count, loader_bundle.source.len, mutated_loader.bytes.len },
+    );
+
+    const total = envelope.encodedLen(kind, zipdata.len, mutated_loader.bytes.len, arch);
     const out = try allocator.alloc(u8, total);
     defer allocator.free(out);
 
-    const sc = try envelope.encode(out, kind, data.len, zipdata, &key, wipe_header, loader_sc, arch);
+    const sc = try envelope.encodeWithLayout(out, kind, data.len, zipdata, &key, wipe_header, mutated_loader.bytes, arch, .{
+        .seed = mutated_loader.seed,
+        .source_hash = mutated_loader.source_hash,
+        .output_hash = mutated_loader.output_hash,
+        .junk_count = mutated_loader.junk_count,
+        .flags = (if (mutated_loader.junk_count != 0) loader_meta_mod.layout_flag_junk else 0) |
+            (if (mutated_loader.block_count > 1) loader_meta_mod.layout_flag_blocks else 0),
+    });
     try writeFile(outpath, sc);
 }
 
