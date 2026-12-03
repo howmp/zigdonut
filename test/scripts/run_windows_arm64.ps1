@@ -59,6 +59,8 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString
 }
 Pass "native ARM64 host"
 
+Copy-Item "$env:WINDIR\System32\ntdll.dll" (Join-Path $OutDir "ntdll-arm64.dll")
+
 $fixture = Join-Path $OutDir "hello_arm64_tls.exe"
 $compiled = Invoke-Native -File "zig" -Arguments @(
     "cc", "-target", "aarch64-windows-gnu", "-O2",
