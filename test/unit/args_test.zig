@@ -19,6 +19,7 @@ test "defaults: infile outfile uses x64 and no wipe" {
     try std.testing.expectEqualStrings("", opts.runtime);
     try std.testing.expectEqualStrings("", opts.domain);
     try std.testing.expect(!opts.seed_set);
+    try std.testing.expect(!opts.dry_run);
 }
 
 test "-w sets wipe flag" {
@@ -75,6 +76,22 @@ test "-n and --count set the artifact count" {
 
     const long = try cli.parse(&.{ "zigdonut", "--count", "7", "in.bin", "out.sc" });
     try std.testing.expectEqual(@as(usize, 7), long.count);
+}
+
+test "--dry-run accepts one or two positional arguments" {
+    const one = try cli.parse(&.{ "zigdonut", "--dry-run", "in.exe" });
+    try std.testing.expect(one.dry_run);
+    try expectString("in.exe", one.infile);
+    try expectString("", one.outfile);
+
+    const alias = try cli.parse(&.{ "zigdonut", "--dryrun", "in.exe", "ignored.sc" });
+    try std.testing.expect(alias.dry_run);
+    try expectString("in.exe", alias.infile);
+    try expectString("ignored.sc", alias.outfile);
+}
+
+test "dry-run still requires an input file" {
+    try std.testing.expectError(error.PositionalCount, cli.parse(&.{ "zigdonut", "--dry-run" }));
 }
 
 test "-h and --help stop parsing" {

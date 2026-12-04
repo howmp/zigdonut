@@ -31,6 +31,7 @@ fn usage() void {
         \\  -d <domain>        AppDomain name (default: use default domain)
         \\  -s <seed>          loader layout seed (decimal or 0x-prefixed)
         \\  -n, --count <count> number of .sc artifacts to generate (default 1)
+        \\  --dry-run          check whether infile is a supported input (outfile optional)
         \\  -h                 help
         \\
     , .{});
@@ -61,6 +62,34 @@ fn classify(data: []const u8) !Format {
     return .{ .elf = try validate.validateElfInfo(data) };
 }
 
+fn dryRun(format: Format) c_int {
+    switch (format) {
+        .dotnet => |info| {
+            std.debug.print(
+                ".NET {s}, runtime {s}, mixed {}\n",
+                .{ if (info.is_dll) "DLL" else "EXE", info.runtime[0..info.runtime_len], info.is_mixed },
+            );
+            if (info.is_mixed) {
+                std.debug.print("mixed-mode (native + managed) assemblies are not supported\n", .{});
+                return 3;
+            }
+            if (info.is_dll) {
+                std.debug.print("dry-run: .NET DLL generation also requires -c <class> and -m <method>\n", .{});
+            }
+            std.debug.print("dry-run: supported .NET {s}\n", .{if (info.is_dll) "DLL" else "EXE"});
+            return 0;
+        },
+        .pe => |kind| {
+            std.debug.print("dry-run: supported PE {s}\n", .{@tagName(kind)});
+            return 0;
+        },
+        .elf => |kind| {
+            std.debug.print("dry-run: supported ELF {s}\n", .{@tagName(kind)});
+            return 0;
+        },
+    }
+}
+
 pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
     if (argc <= 0) {
         usage();
@@ -81,10 +110,14 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         return 1;
     }
 
-    std.debug.print(
-        "infile: {s} outfile: {s} count: {} wipeheader: {}\n",
-        .{ opts.infile, opts.outfile, opts.count, opts.wipe_header },
-    );
+    if (opts.dry_run) {
+        std.debug.print("infile: {s} dry-run: true\n", .{opts.infile});
+    } else {
+        std.debug.print(
+            "infile: {s} outfile: {s} count: {} wipeheader: {}\n",
+            .{ opts.infile, opts.outfile, opts.count, opts.wipe_header },
+        );
+    }
 
     const data = readFile(opts.infile) catch |err| {
         std.debug.print("read file: {s}: {s}\n", .{ opts.infile, @errorName(err) });
@@ -96,6 +129,8 @@ pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         std.debug.print("unsupported file format: {s} ({s})\n", .{ opts.infile, @errorName(err) });
         return 3;
     };
+
+    if (opts.dry_run) return dryRun(format);
 
     const result: anyerror!void = switch (format) {
         .dotnet => |info| blk: {

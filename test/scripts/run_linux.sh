@@ -297,11 +297,19 @@ check_dotnet_envelopes() {
     run_case gen-dotnet-wipe "$gen" -w "$hello" "$out/dotnet_wipe.sc"
     run_case inspect-dotnet-wipe "$inspect" "$out/dotnet_wipe.sc" --expect-wipe 0
 
+    run_case dry-run-dotnet "$gen" --dry-run "$hello"
+    assert_grep "$out/logs/dry-run-dotnet.log" "dry-run: supported .NET EXE"
+
     run_case_expect 1 gen-dotnet-dll-missing-class "$gen" "$fixtures/lib_static.dll" "$out/dotnet_bad.sc"
     assert_no_file "$out/dotnet_bad.sc"
 
+    run_case dry-run-dotnet-dll "$gen" --dry-run "$fixtures/lib_static.dll"
+    assert_grep "$out/logs/dry-run-dotnet-dll.log" "dry-run: supported .NET DLL"
+
     if command -v python3 >/dev/null 2>&1; then
         run_case make-mixed python3 test/tools/mutate_mixed.py "$hello" "$out/mixed.exe"
+        run_case_expect 3 dry-run-mixed "$gen" --dry-run "$out/mixed.exe"
+        assert_grep "$out/logs/dry-run-mixed.log" "mixed-mode"
         run_case_expect 3 gen-mixed "$gen" "$out/mixed.exe" "$out/mixed.sc"
         assert_no_file "$out/mixed.sc"
         if [ -f "$fixtures/hello_args_x64.exe" ]; then
@@ -334,6 +342,13 @@ check_dotnet_envelopes() {
 
 if [ "$mode" = "gen" ]; then
     check_artifacts
+
+    sentinel="$out/dry-run-sentinel.sc"
+    printf 'keep existing output\n' >"$sentinel"
+    run_case dry-run-pe64 "$gen" --dry-run testdata/rusthello64.exe "$sentinel"
+    assert_grep "$out/logs/dry-run-pe64.log" "dry-run: supported PE x64"
+    assert_grep "$sentinel" "keep existing output"
+    run_case dry-run-elf "$gen" --dry-run "$test_elf"
 
     # --- PE branches -----------------------------------------------------
     run_case gen-pe64 "$gen" testdata/rusthello64.exe "$out/pe64.sc"
@@ -409,6 +424,7 @@ if [ "$mode" = "gen" ]; then
     assert_no_file "$out/missing.sc"
 
     head -c 128 /dev/urandom >"$out/random.bin"
+    run_case_expect 3 dry-run-random "$gen" --dry-run "$out/random.bin"
     run_case_expect 3 gen-random "$gen" "$out/random.bin" "$out/random.sc"
     assert_no_file "$out/random.sc"
 

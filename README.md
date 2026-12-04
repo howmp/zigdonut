@@ -151,6 +151,20 @@ zigdonut.exe -c Namespace.Class -m Run -p "arg1 arg2" -d mydomain \
 | `-d <domain>` | AppDomain 名称；默认空，使用 Default AppDomain |
 | `-s <seed>` | loader 静态布局 seed，支持十进制或 `0x` 前缀；相同 seed 得到相同 loader 布局 |
 | `-n <count>` | 一次生成的 `.sc` 数量，默认 1；大于 1 时输出名追加 `_1` 到 `_N` |
+| `--dry-run` | 只检测输入文件是否受支持，不生成或写入 shellcode；可省略输出文件 |
+
+检测输入格式：
+
+```bash
+zigdonut.exe --dry-run input.exe
+zigdonut.exe --dry-run input.dll
+zigdonut.exe --dry-run busybox
+```
+
+成功时返回 `0` 并打印识别到的 PE/.NET/ELF 类型；文件读取失败或格式不支持时
+分别返回 `2`、`3`。`--dry-run` 不要求 `-c/-m`，因此 .NET DLL 只要格式受支持
+就会通过检测。为兼容原命令形式，也可以保留输出参数，但 dry run 不会创建或
+修改该文件。
 
 `-p` 为空时，.NET EXE 的 `Main(string[] args)` 使用宿主进程命令行
 （自动丢弃宿主 exe 路径）。DLL 没有 `-p` 时传 `null` 参数数组。

@@ -67,7 +67,7 @@ test/
 - `dotnetabi_test.zig` / `abi_check.zig`：x86/x64 `VARIANT`、`SAFEARRAY`、
   `GUID` 布局；x86/x64/ARM64 以交叉编译对象检查。
 - `arm64reloc_test.zig`：ARM64 ADRP/ADR/ADD/LDR base relocation 指令修补。
-- `args_test.zig`：生成器 CLI 默认值、选项、批量数量、缺值、未知选项、位置参数。
+- `args_test.zig`：生成器 CLI 默认值、选项、批量数量、dry-run、缺值、未知选项、位置参数。
 - `dotnetblob_test.zig`：blob 写/解析往返、args 0/8100/8101、名称 255/256、
   截断、超长 assembly 长度、错误 magic/version/type、runtime 候选顺序。
 - `envelope_test.zig`：PE x86/x64/ARM64、Linux x86/x64/ARM64/RISC-V 64 信封偏移、wipe、layout 记录、
@@ -103,6 +103,7 @@ Linux（`run_linux.sh`）：
 - `test_elf-x86` / `test_elf-arm64` / `test_elf-riscv64` → 对应 loader；
   安装 QEMU user-mode 时用 `qemu-i386` / `qemu-aarch64` / `qemu-riscv64`
   执行并校验 auxv/参数；
+- `--dry-run`：PE/.NET/ELF 支持性检测、不写输出、DLL 无需 `-c/-m`、mixed-mode 拒绝；
 - CLI 错误路径：缺文件 2、随机文件/ET_EXEC/ mixed-mode 3、8101 参数 1；
 - .NET EXE/DLL/blob 字段、`-a x86`、`-p`、`-r`、`-d`、名称边界；
 - `elfscloader` 执行后断言 `argc`/`argv`/`cwd=/tmp`/`AT_PAGESZ`/`AT_NULL`，

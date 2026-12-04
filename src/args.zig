@@ -21,6 +21,7 @@ pub const Options = struct {
     count: usize = 1,
     infile: []const u8 = "",
     outfile: []const u8 = "",
+    dry_run: bool = false,
     help: bool = false,
 };
 
@@ -34,7 +35,8 @@ pub const ParseError = error{
     BadSeed,
     /// -n value is not a positive integer.
     BadCount,
-    /// Exactly two positional arguments (infile, outfile) are required.
+    /// Exactly two positional arguments (infile, outfile) are required
+    /// unless --dry-run is set, in which case infile is sufficient.
     PositionalCount,
     /// More than two positional arguments.
     TooManyPositionals,
@@ -63,6 +65,10 @@ pub fn parse(argv: []const [*:0]const u8) ParseError!Options {
         }
         if (std.mem.eql(u8, a, "-w")) {
             opts.wipe_header = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--dry-run") or std.mem.eql(u8, a, "--dryrun")) {
+            opts.dry_run = true;
             continue;
         }
 
@@ -98,6 +104,8 @@ pub fn parse(argv: []const [*:0]const u8) ParseError!Options {
             } else if (std.mem.eql(u8, a, "-n") or std.mem.eql(u8, a, "--count")) {
                 opts.count = std.fmt.parseInt(usize, v, 10) catch return error.BadCount;
                 if (opts.count == 0) return error.BadCount;
+            } else if (std.mem.eql(u8, a, "--dry-run") or std.mem.eql(u8, a, "--dryrun")) {
+                return error.UnknownOption;
             } else {
                 return error.UnknownOption;
             }
@@ -109,8 +117,12 @@ pub fn parse(argv: []const [*:0]const u8) ParseError!Options {
         npos += 1;
     }
 
-    if (npos != pos.len) return error.PositionalCount;
+    if (opts.dry_run) {
+        if (npos == 0) return error.PositionalCount;
+    } else if (npos != pos.len) {
+        return error.PositionalCount;
+    }
     opts.infile = pos[0];
-    opts.outfile = pos[1];
+    if (npos == pos.len) opts.outfile = pos[1];
     return opts;
 }
